@@ -41,6 +41,27 @@ class DownUpsample:
         return f"{self.__class__.__name__}(factor={self.factor}, upsample_mode={self.upsample_mode})"
 
 
+class RandomDownUpsample:
+    """Apply DownUpsample with a factor drawn uniformly at random from *factors* for every image.
+
+    A factor of 1 leaves the image at its original resolution, so including 1 in *factors* keeps
+    full-resolution images in the training mix with the same probability as every other level.
+    """
+
+    def __init__(self, factors: Iterable[int], upsample_mode: str = "bilinear"):
+        self.factors = [int(f) for f in factors]
+        if not self.factors:
+            raise ValueError("RandomDownUpsample needs at least one factor")
+        self.ops = [DownUpsample(f, upsample_mode=upsample_mode) for f in self.factors]
+
+    def __call__(self, img: torch.Tensor) -> torch.Tensor:
+        idx = int(torch.randint(len(self.ops), (1,)).item())
+        return self.ops[idx](img)
+
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}(factors={self.factors}, upsample_mode={self.ops[0].upsample_mode})"
+
+
 def build_isic_val_transform(image_size: int = 224, downsample_factor: int = 1, upsample_mode: str = "bilinear"):
     tfms = [
         transforms.ToPILImage(),
@@ -54,8 +75,10 @@ def build_isic_val_transform(image_size: int = 224, downsample_factor: int = 1, 
     return transforms.Compose(tfms)
 
 
-def build_isic_train_transform(image_size: int = 224):
-    return transforms.Compose([
+def build_isic_train_transform(image_size: int = 224, downsample_factors=None, upsample_mode: str = "bilinear"):
+    """downsample_factors: if given, each training image is degraded with a factor drawn uniformly
+    from this list (see RandomDownUpsample), after augmentation and before normalization."""
+    tfms = [
         transforms.ToPILImage(),
         transforms.RandomResizedCrop(int(image_size), scale=(0.7, 1.0)),
         transforms.RandomApply([
@@ -65,8 +88,11 @@ def build_isic_train_transform(image_size: int = 224):
             transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
         ], p=0.7),
         transforms.ToTensor(),
-        transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-    ])
+    ]
+    if downsample_factors:
+        tfms.append(RandomDownUpsample(downsample_factors, upsample_mode=upsample_mode))
+    tfms.append(transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)))
+    return transforms.Compose(tfms)
 
 
 def prepare_isic_table(
