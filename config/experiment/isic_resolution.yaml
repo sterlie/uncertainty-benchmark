@@ -4,8 +4,11 @@ lr: 0.001
 weight_decay: 0.0
 normalize: true
 distortion_pattern: resolution
-# Evaluate the saved ISIC models (models/isic/<method>/) on the standard split; never train
-load_pretrained_only: true
+# Train new models on the standard split, where every training image is downsampled to one of the
+# severity_levels factors below (each with equal probability, factor 1 = original resolution).
+# They are saved under models/isic/resolution/<method>/ so the standard ISIC models are untouched.
+train_on_all_resolutions: true
+model_subdir: resolution
 
 # Test images are downsampled by `factor` with average pooling (factor x factor blocks) and
 # upsampled back to dataset.image_size (224px), so every level has the same number of pixels
