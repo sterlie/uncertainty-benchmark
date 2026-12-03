@@ -40,7 +40,7 @@ class HetXL(Method):
         self.model.load_state_dict(checkpoint)
 
     def hook(self, module, input, output):
-        self.features = output.detach()
+        self.features = output
 
     def __init__(self, config):
         self.sample_size = config.method.get('sample_size', 100)
@@ -177,9 +177,7 @@ class HetXL(Method):
             criterion = nn.CrossEntropyLoss(loss_weight)
 
         # Training
-
-        best_acc = 0.0
-        best_previous_loss = float('inf')
+        best_val_loss = float('inf')
         epochs = self.config.optimizer.get('epochs', 10)
         dataset_name = self.config.dataset.name
         model_name = self.config.model.name
@@ -213,7 +211,7 @@ class HetXL(Method):
 
             avg_loss = total_loss / len(train_loader)
 
-            # -------- VALIDATION --------
+            # Validation
             self.model.eval()
             val_loss = 0.0
             val_correct = 0
@@ -243,8 +241,8 @@ class HetXL(Method):
             else:
                 val_acc = val_correct / len(valid_loader.dataset)
 
-            if val_acc > best_acc:
-                best_acc = val_acc
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
                 torch.save(self._get_checkpoint_state(), _best_ckpt)
 
             print(
