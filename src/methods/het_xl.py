@@ -155,8 +155,18 @@ class HetXL(Method):
             pre_logits = features.unsqueeze(1) + samples  # [B, S, D]
             logits = last_layer(pre_logits)
 
+        # Estimated variance of each class logit under the noise covariance Sigma = V V^T + diag(sigma^2)
+        if self.use_het:
+            # noise on the logits: Var(logit_c) = sigma_c^2 + sum_r V_cr^2
+            variance = diagonal_std ** 2 + (low_rank_cov ** 2).sum(dim=-1)  # [B, C]
+        else:
+            # noise on the features, passed through the last layer W: Var(logits) = diag(W Sigma W^T)
+            W = last_layer.weight  # [C, D]
+            WV = torch.einsum("cd,bdr->bcr", W, low_rank_cov)  # [B, C, R]
+            variance = (WV ** 2).sum(-1) + (diagonal_std ** 2) @ (W ** 2).T  # [B, C]
+        variance = variance / self.temperature ** 2
+
         logits_temperature = logits / self.temperature
-        variance = diagonal_std ** 2 + (low_rank_cov ** 2).sum(dim=-1)  # [B, C | D] estimated variance: diagonal of Sigma = V V^T + diag(sigma^2)
         self.handle.remove()
         if return_mean:
             if return_variance:
@@ -290,9 +300,9 @@ class HetXL(Method):
             reduction = True
 
         # Aleatoric uncertainty = the variance estimated by HET-XL.
-        aleatoric_uncertainty = variance.to(self.device)
-        if reduction or not self.use_het:
-            aleatoric_uncertainty = aleatoric_uncertainty.mean(dim=-1)
+        aleatoric_uncertainty = variance.to(self.device)  # [N, C]
+        if reduction:
+            aleatoric_uncertainty = aleatoric_uncertainty.sum(-1)  # [N]
         total_uncertainty = aleatoric_uncertainty
         epistemic_uncertainty = torch.zeros_like(aleatoric_uncertainty)
 
