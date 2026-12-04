@@ -436,7 +436,13 @@ def main(cfg: DictConfig) -> None:
         method_cfg.seed = run_seed  # e.g. ensemble seeds its members from config.seed
         method = MethodFactory.create(method_cfg)
 
-        model_dir  = project_root / "models" / dataset_name / method_name / run_name
+        # Experiments that train on different data (e.g. isic_resolution) set model_subdir so they
+        # neither load nor overwrite the standard models of this dataset.
+        model_subdir = cfg.experiment.get("model_subdir", None)
+        model_root = project_root / "models" / dataset_name
+        if model_subdir:
+            model_root = model_root / str(model_subdir)
+        model_dir  = model_root / method_name / run_name
         result_dir = results_root / run_date / experiment_name / method_name / run_name
         plot_dir   = project_root / "plots"  / run_date / experiment_name / method_name / run_name
 

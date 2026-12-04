@@ -64,10 +64,12 @@ ORDERS = {
     #'chexpert_age':     ['age_group_0', 'age_group_1', 'age_group_2'] ,
     'chexpert_disease': [f'disease_{i}' for i in range(7)],
     'chexpert_gender':  ['Male', 'Female'],
+    'chexpert_amb':     ['0', '1'], 
 
 
     # VIN
     'vin_disease':      [f'disease_{i}' for i in range(7)],
+    'vin_amb':     ['0', '1'], 
 
 
 
@@ -102,9 +104,12 @@ XLABELS = {
     'chexpert_age':     'Age group',
     'chexpert_disease': 'Disease count',
     'chexpert_gender':  'Gender',
+    'chexpert_amb':     'Ambiguity', 
+
 
     # VIN
-    'vin_disease':       'Disease count'       
+    'vin_disease':       'Disease count',
+    'vin_amb':      'Ambiguity',        
 
 }
 
@@ -123,7 +128,8 @@ legend_map = {
     'entropy':               'Entropy',
 }
 methods = {
-    'epistemic_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'het_xl'],
+    # HET-XL only estimates aleatoric uncertainty (its noise variance); its epistemic is all zeros
+    'epistemic_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu'],
     'aleatoric_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'het_xl', 'entropy'],
     'total_uncertainty':     ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'het_xl', 'entropy'],
 }
@@ -184,9 +190,9 @@ def _mean_sd(values, axis=0):
     return mean, np.nan_to_num(sd)
 
 
-def _plot_band(ax, x, mean, sd, color=None, label=None, alpha=0.15, **kwargs):
+def _plot_band(ax, x, mean, sd, color=None, label=None, alpha=0.15, line_alpha=1.0, **kwargs):
     """Line for the mean across runs plus a shaded mean ± sd band (only if there is spread)."""
-    line, = ax.plot(x, mean, color=color, label=label, **kwargs)
+    line, = ax.plot(x, mean, color=color, label=label, alpha=line_alpha, **kwargs)
     sd = np.nan_to_num(np.asarray(sd, dtype=float))
     if np.any(sd > 0):
         mean = np.asarray(mean, dtype=float)
@@ -236,9 +242,16 @@ def _finite_auroc(labels, scores):
     return roc_auc_score(labels, scores)
 
 
+PLOTS_DIR = Path(__file__).parent.parent / 'plots'
+SAVE_SUBDIR = None  # if set, every figure is saved to PLOTS_DIR/SAVE_SUBDIR/<file name>
+
+
 def _save(fig, name):
-    out = Path(__file__).parent.parent / 'plots' / name
-    out.parent.mkdir(exist_ok=True)
+    if SAVE_SUBDIR is not None:
+        out = PLOTS_DIR / SAVE_SUBDIR / Path(name).name
+    else:
+        out = PLOTS_DIR / name
+    out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, bbox_inches='tight')
     print(f'Saved → {out}')
 
@@ -565,6 +578,116 @@ def plot_ambiguity_auroc(experiment, save=True):
     )
 
 
+def plot_ambiguity_lines(experiment, save=True):
+    """1×3 line plot (epistemic / aleatoric / total): mean uncertainty of the non-ambiguous (0)
+    and ambiguous (1) groups, one line per method, read from amb_task_performance.json.
+    Band = ± sd across runs (only when num_runs > 1). The legend gives Δ = mean(1) - mean(0)."""
+    if experiment not in results:
+        print(f'{experiment} not available'); return
+    rd = results[experiment]
+    order = ORDERS[experiment]
+    u_types = ['epistemic_uncertainty', 'aleatoric_uncertainty', 'total_uncertainty']
+
+    fig, axes = plt.subplots(1, 3, figsize=(17, 5), sharey=False)
+    fig.suptitle(f'{experiment}  —  mean uncertainty by ambiguity', fontsize=14)
+    for ax, u_type in zip(axes, u_types):
+        for method in methods.get(u_type, methods['total_uncertainty']):
+            mdir = _method_dir(rd, method)
+            if mdir is None:
+                continue
+            runs = []
+            for run_dir in _run_dirs(mdir):
+                perf_path = run_dir / 'amb_task_performance.json'
+                if not perf_path.exists():
+                    continue
+                with open(perf_path) as f:
+                    vals = json.load(f).get(f'amb_dist_{u_type}')
+                if vals is not None and len(vals) == len(order):
+                    runs.append(vals)
+            if not runs:
+                continue
+            ys, sds = _mean_sd(runs)
+            name = legend_map.get(method, method)
+            _plot_band(ax, order, ys, sds, color=palette_dict.get(name),
+                       label=f'{name} (Δ={ys[-1] - ys[0]:.3g})', linewidth=1.5, marker='o', markersize=4)
+        ax.set_title(u_type.replace('_', ' ').title(), fontsize=10)
+        ax.set_xlabel(XLABELS[experiment], fontsize=9)
+        ax.set_ylabel('Mean uncertainty', fontsize=9)
+        ax.set_xticks(range(len(order)))
+        ax.set_xticklabels(['Not ambiguous (0)', 'Ambiguous (1)'] if len(order) == 2 else order, fontsize=8)
+        ax.legend(fontsize=7)
+    plt.tight_layout()
+    if save:
+        _save(fig, f'ambiguity_lines_{experiment}.pdf')
+    plt.show()
+
+
+_STYLE_ALPHA = {'-': 1.0, '--': 0.33, ':': 0.33}  # fade dashed (epistemic) and dotted (total) lines
+
+
+def plot_ambiguity_lines_combined(experiment, save=True):
+    """Single-window version of plot_ambiguity_lines: all three uncertainty types in one axes.
+    Colour = method, line style = uncertainty type (epistemic '--', aleatoric '-', total ':').
+    Each uncertainty type is divided by its largest mean over all methods and both groups, so
+    the types share one [0, 1] scale while keeping the differences between methods."""
+    if experiment not in results:
+        print(f'{experiment} not available'); return
+    rd = results[experiment]
+    order = ORDERS[experiment]
+    styles = {'epistemic_uncertainty': '--', 'aleatoric_uncertainty': '-', 'total_uncertainty': ':'}
+
+    curves = {u: {} for u in styles}
+    for u_type in styles:
+        for method in methods.get(u_type, methods['total_uncertainty']):
+            mdir = _method_dir(rd, method)
+            if mdir is None:
+                continue
+            runs = []
+            for run_dir in _run_dirs(mdir):
+                perf_path = run_dir / 'amb_task_performance.json'
+                if not perf_path.exists():
+                    continue
+                with open(perf_path) as f:
+                    vals = json.load(f).get(f'amb_dist_{u_type}')
+                if vals is not None and len(vals) == len(order):
+                    runs.append(vals)
+            if runs:
+                curves[u_type][method] = _mean_sd(runs)
+
+    fig, ax = plt.subplots(figsize=(9, 6))
+    for u_type, ls in styles.items():
+        if not curves[u_type]:
+            continue
+        scale = np.nanmax([np.nanmax(np.abs(m)) for m, _ in curves[u_type].values()])
+        scale = scale if np.isfinite(scale) and scale > 0 else 1.0
+        for method, (ys, sds) in curves[u_type].items():
+            name = legend_map.get(method, method)
+            _plot_band(ax, order, ys / scale, sds / scale, color=palette_dict.get(name),
+                       linestyle=ls, linewidth=1.6, marker='o', markersize=3, line_alpha=_STYLE_ALPHA[ls])
+
+    ax.set_xticks(range(len(order)))
+    ax.set_xticklabels(['Not ambiguous (0)', 'Ambiguous (1)'] if len(order) == 2 else order)
+    ax.set_xlabel(XLABELS[experiment])
+    ax.set_ylabel('Normalized mean uncertainty')
+    ax.set_title(f'{experiment}  —  uncertainty by ambiguity (normalized per type)')
+
+    present = [m for m in methods['total_uncertainty']
+               if any(m in curves[u] for u in styles)]
+    method_handles = [plt.Line2D([], [], color=palette_dict.get(legend_map.get(m, m)), lw=2,
+                                 label=legend_map.get(m, m)) for m in present]
+    type_handles = [plt.Line2D([], [], color='black', ls=ls, lw=1.6, alpha=_STYLE_ALPHA[ls], label=u.split('_')[0].title())
+                    for u, ls in styles.items()]
+    leg1 = ax.legend(handles=method_handles, title='Method', fontsize=7, loc='upper left',
+                     bbox_to_anchor=(1.01, 1))
+    ax.add_artist(leg1)
+    ax.legend(handles=type_handles, title='Uncertainty', fontsize=7, loc='lower left',
+              bbox_to_anchor=(1.01, 0))
+    plt.tight_layout()
+    if save:
+        _save(fig, f'ambiguity_lines_combined_{experiment}.pdf')
+    plt.show()
+
+
 def _amb_task_auroc_compare_barplot(exp1, exp2, col1, col2, json_key, title, filename_prefix, save=True):
     """Shared helper: grouped bar chart comparing an amb_task AUROC field across two experiments."""
     rows = []
@@ -863,6 +986,30 @@ def plot_chest_epistemic_auroc_compare(date_overrides=None, target_frac=0.25, sa
 
 
 # ── Plot 5: All methods combined — 1×3 (one panel per uncertainty type) ───────
+def _draw_utype_panel(ax, rd, order, u_type, normalize):
+    """All available methods' mean uncertainty of one type over the OOD levels on *ax*.
+    Entropy only appears in total, TTA only in total and aleatoric. Returns the methods drawn."""
+    allowed_u_types = {
+        'entropy': {'total_uncertainty'},
+        'TTA':     {'aleatoric_uncertainty', 'total_uncertainty'},
+    }
+    m_list    = methods.get(u_type, methods['total_uncertainty'])
+    m_list    = [m for m in m_list if u_type in allowed_u_types.get(m, {u_type})]
+    available = [m for m in m_list if _method_dir(rd, m) is not None]
+    for method in available:
+        ys, sds = zip(*(_ood_mean_sd(rd, method, lv, u_type) for lv in order))
+        name  = legend_map.get(method, method)
+        label = name
+        if normalize:
+            ys, sds = np.asarray(ys, dtype=float), np.asarray(sds, dtype=float)
+            factor  = np.nanmax(ys) if np.any(np.isfinite(ys)) else np.nan
+            if np.isfinite(factor) and factor != 0:
+                ys, sds = ys / factor, sds / factor
+                label = f'{name} (max={factor:.3g})'
+        _plot_band(ax, order, ys, sds, color=palette_dict.get(name), label=label, linewidth=1.5)
+    return available
+
+
 def plot_combined_methods(experiment, sharey=False, save=True, normalize=False):
     """1×3 figure: each panel shows all available methods for one uncertainty type.
 
@@ -879,27 +1026,8 @@ def plot_combined_methods(experiment, sharey=False, save=True, normalize=False):
     fig, axes = plt.subplots(1, 3, figsize=(17, 5), sharey=sharey)
     fig.suptitle(f'{experiment}', fontsize=14)
 
-    # Entropy only in total; TTA only in total and aleatoric.
-    allowed_u_types = {
-        'entropy': {'total_uncertainty'},
-        'TTA':     {'aleatoric_uncertainty', 'total_uncertainty'},
-    }
-
     for ax, u_type in zip(axes, u_types):
-        m_list    = methods.get(u_type, methods['total_uncertainty'])
-        m_list    = [m for m in m_list if u_type in allowed_u_types.get(m, {u_type})]
-        available = [m for m in m_list if _method_dir(rd, m) is not None]
-        for method in available:
-            ys, sds = zip(*(_ood_mean_sd(rd, method, lv, u_type) for lv in order))
-            name  = legend_map.get(method, method)
-            label = name
-            if normalize:
-                ys, sds = np.asarray(ys, dtype=float), np.asarray(sds, dtype=float)
-                factor  = np.nanmax(ys) if np.any(np.isfinite(ys)) else np.nan
-                if np.isfinite(factor) and factor != 0:
-                    ys, sds = ys / factor, sds / factor
-                    label = f'{name} (max={factor:.3g})'
-            _plot_band(ax, order, ys, sds, color=palette_dict.get(name), label=label, linewidth=1.5)
+        _draw_utype_panel(ax, rd, order, u_type, normalize)
         ax.set_title(u_type.replace('_', ' ').title(), fontsize=10)
         ax.set_xlabel(xlabel, fontsize=9)
         ax.set_ylabel('Normalized Uncertainty Score' if normalize else 'Uncertainty Score', fontsize=9)
@@ -914,6 +1042,274 @@ def plot_combined_methods(experiment, sharey=False, save=True, normalize=False):
         suffix = '_normalized' if normalize else ''
         subfolder = 'normalized_plots' if normalize else 'not_normalized_plots'
         _save(fig, f'{subfolder}/combined_methods_{experiment}{suffix}.pdf')
+    plt.show()
+
+
+_COMBINED_STYLES = {'epistemic_uncertainty': '--', 'aleatoric_uncertainty': '-', 'total_uncertainty': ':'}
+
+
+def _draw_combined_single(ax, experiment, normalize=True, u_types=None, title=None, show_factors=False):
+    """Draw all methods / uncertainty types of one experiment on *ax* (colour = method, line
+    style = uncertainty type). With show_factors, each line is labelled with its normalisation
+    factor (for the legend). Returns the list of methods drawn."""
+    rd, order = results[experiment], ORDERS[experiment]
+    styles = {u: ls for u, ls in _COMBINED_STYLES.items() if u_types is None or u in u_types}
+    allowed_u_types = {
+        'entropy': {'total_uncertainty'},
+        'TTA':     {'aleatoric_uncertainty', 'total_uncertainty'},
+    }
+    used = []
+    for u_type, ls in styles.items():
+        if len(styles) == 1:
+            ls = '-'  # a single uncertainty type needs no line style to tell types apart
+        m_list = [m for m in methods.get(u_type, methods['total_uncertainty'])
+                  if u_type in allowed_u_types.get(m, {u_type}) and _method_dir(rd, m) is not None]
+        for method in m_list:
+            ys, sds = zip(*(_ood_mean_sd(rd, method, lv, u_type) for lv in order))
+            ys, sds = np.asarray(ys, dtype=float), np.asarray(sds, dtype=float)
+            name = legend_map.get(method, method)
+            label = name
+            if normalize:
+                factor = np.nanmax(ys) if np.any(np.isfinite(ys)) else np.nan
+                if np.isfinite(factor) and factor != 0:
+                    ys, sds = ys / factor, sds / factor
+                    label = f'{name} (max={factor:.3g})'
+            _plot_band(ax, order, ys, sds, color=palette_dict.get(name), linestyle=ls, linewidth=1.6,
+                       line_alpha=_STYLE_ALPHA[ls], label=label if show_factors else None)
+            if method not in used:
+                used.append(method)
+    ax.set_title(experiment if title is None else title)
+    ax.set_xlabel(XLABELS[experiment])
+    ax.set_ylabel('Normalized Uncertainty Score' if normalize else 'Uncertainty Score')
+    ax.tick_params(axis='x', rotation=45, labelsize=8)
+    return used
+
+
+def _combined_legends(ax, used, styles):
+    method_handles = [plt.Line2D([], [], color=palette_dict.get(legend_map.get(m, m)), lw=2,
+                                 label=legend_map.get(m, m)) for m in used]
+    type_handles = [plt.Line2D([], [], color='black', ls=ls, lw=1.6, alpha=_STYLE_ALPHA[ls], label=u.split('_')[0].title())
+                    for u, ls in styles.items()]
+    leg1 = ax.legend(handles=method_handles, title='Method', fontsize=7, loc='upper left',
+                     bbox_to_anchor=(1.01, 1))
+    ax.add_artist(leg1)
+    ax.legend(handles=type_handles, title='Uncertainty', fontsize=7, loc='lower left',
+              bbox_to_anchor=(1.01, 0))
+
+
+def plot_combined_methods_single(experiment, normalize=True, save=True):
+    """Single-window version of plot_combined_methods: colour = method, line style = uncertainty
+    type (epistemic '--', aleatoric '-', total ':'). With normalize=True each method's curve is
+    divided by the max of its mean curve across levels (per uncertainty type), as in
+    plot_combined_methods."""
+    if experiment not in results:
+        print(f'{experiment} not available'); return
+    fig, ax = plt.subplots(figsize=(max(9, len(ORDERS[experiment]) * 0.8), 6))
+    used = _draw_combined_single(ax, experiment, normalize)
+    _combined_legends(ax, used, _COMBINED_STYLES)
+    plt.tight_layout()
+    if save:
+        suffix = '_normalized' if normalize else ''
+        subfolder = 'normalized_plots' if normalize else 'not_normalized_plots'
+        _save(fig, f'{subfolder}/combined_methods_single_{experiment}{suffix}.pdf')
+    plt.show()
+
+
+def plot_epistemic(experiments=('isic_age', 'isic_skin_tone'), normalize=True, sharey=True, save=True,
+                   title='MILK', u_type='epistemic_uncertainty'):
+    """One uncertainty type (*u_type*) in two windows side by side (default isic_age and
+    isic_skin_tone), one line per method. Each legend lists the method's normalisation factor
+    (max of its mean curve), which differs per experiment."""
+    missing = [e for e in experiments if e not in results]
+    if missing:
+        print(f'{missing} not available'); return
+    fig, axes = plt.subplots(1, len(experiments), figsize=(7.5 * len(experiments), 5.5), sharey=sharey)
+    for ax, exp in zip(np.atleast_1d(axes), experiments):
+        _draw_combined_single(ax, exp, normalize, u_types=(u_type,), title='', show_factors=True)
+        ax.legend(fontsize=5, loc='upper right')
+    for ax in np.atleast_1d(axes)[1:]:
+        ax.set_ylabel('')
+    np.atleast_1d(axes)[0].set_ylabel(f'{u_type.split("_")[0].title()} uncertainty')
+    fig.suptitle(f'{title}', fontsize=14)
+    plt.tight_layout()
+    if save:
+        suffix = '_normalized' if normalize else ''
+        subfolder = 'normalized_plots' if normalize else 'not_normalized_plots'
+        _save(fig, f'{subfolder}/milk_{u_type.split("_")[0]}_{"_".join(experiments)}{suffix}.pdf')
+    plt.show()
+
+
+def plot_chexpert_epistemic(normalize=True, sharey=True, save=True, u_type='epistemic_uncertainty'):
+
+    plot_epistemic(('chexpert_age', 'chexpert_disease'), normalize, sharey, save, title='CheXpert', u_type=u_type)
+
+
+def plot_isic_epistemic(normalize=True, sharey=True, save=True, u_type='epistemic_uncertainty'):
+    """plot_milk_alea for ISIC: age and skin tone side by side."""
+    plot_epistemic(('isic_age', 'isic_skin_tone'), normalize, sharey, save, title='MILK', u_type=u_type)
+
+
+def plot_nih_alea(normalize=True, sharey=True, save=True, u_type='epistemic_uncertainty'):
+    """plot_milk_alea for NIH: age and disease side by side."""
+    plot_epistemic(('nih_age', 'nih_disease'), normalize, sharey, save, title='NIH', u_type=u_type)
+
+
+def plot_uncertainty_single(experiment, u_type='aleatoric_uncertainty', normalize=True, save=True, title=None):
+    """Single-window plot of one uncertainty type, one line per method, normalisation factor in
+    the legend. Works for level experiments (e.g. isic_resolution) and for ambiguity experiments
+    (x = ambiguity 0/1, read from amb_task_performance.json)."""
+    if experiment not in results:
+        print(f'{experiment} not available'); return
+    order = ORDERS[experiment]
+    fig, ax = plt.subplots(figsize=(max(7, len(order) * 0.9), 5.5))
+    if experiment.endswith('_amb'):
+        rd = results[experiment]
+        for method in methods.get(u_type, methods['total_uncertainty']):
+            mdir = _method_dir(rd, method)
+            if mdir is None:
+                continue
+            runs = []
+            for run_dir in _run_dirs(mdir):
+                perf_path = run_dir / 'amb_task_performance.json'
+                if perf_path.exists():
+                    with open(perf_path) as f:
+                        vals = json.load(f).get(f'amb_dist_{u_type}')
+                    if vals is not None and len(vals) == len(order):
+                        runs.append(vals)
+            if not runs:
+                continue
+            ys, sds = _mean_sd(runs)
+            name, label = legend_map.get(method, method), legend_map.get(method, method)
+            if normalize:
+                factor = np.nanmax(ys)
+                if np.isfinite(factor) and factor != 0:
+                    ys, sds = ys / factor, sds / factor
+                    label = f'{name} (max={factor:.3g})'
+            _plot_band(ax, order, ys, sds, color=palette_dict.get(name), label=label, linewidth=1.6,
+                       marker='o', markersize=4)
+        ax.set_xticks(range(len(order)))
+        ax.set_xticklabels(['Not ambiguous (0)', 'Ambiguous (1)'] if len(order) == 2 else order)
+        ax.set_xlabel(XLABELS[experiment])
+        ax.set_ylabel('Normalized Uncertainty Score' if normalize else 'Uncertainty Score')
+    else:
+        _draw_combined_single(ax, experiment, normalize, u_types=(u_type,), title='', show_factors=True)
+    ax.set_ylabel(f'{u_type.split("_")[0].title()} uncertainty')
+    ax.legend(fontsize=7, loc='upper left')
+    ax.set_title(experiment if title is None else title)
+    plt.tight_layout()
+    if save:
+        suffix = '_normalized' if normalize else ''
+        _save(fig, f'single_{u_type.split("_")[0]}_{experiment}{suffix}.pdf')
+    plt.show()
+
+
+def plot_dominant_rank_per_level(experiment, exclude=(), save=True):
+    """Share of OOD samples per level where the aleatoric (A) or epistemic (E) uncertainty has
+    the lower rank (ties = T), one panel per method. For each method AU and EU are ranked over
+    all OOD samples of all levels and runs together (rank 1 = most uncertain), which removes the
+    scale difference between AU and EU. Samples with a non-finite AU or EU are dropped; methods
+    without a separate AU / EU (entropy, TTA) are skipped. Returns the counts table."""
+    if experiment not in results:
+        print(f'{experiment} not available'); return
+    rd = results[experiment]
+    levels = ORDERS[experiment]
+    ood_methods = [m for m in methods['epistemic_uncertainty']
+                   if m not in exclude and _method_dir(rd, m) is not None]
+    rows = []
+    for m in ood_methods:
+        for run_dir in _run_dirs(_method_dir(rd, m)):
+            for lv in levels:
+                pth = _level_pkl_path(run_dir, lv)
+                if pth is None:
+                    continue
+                u = load_pkl(pth)
+                rows.append(pd.DataFrame({
+                    'method': m, 'level': lv, 'run': run_dir.name,
+                    'au': _extract_uncertainty_array(u, m, 'aleatoric_uncertainty'),
+                    'eu': _extract_uncertainty_array(u, m, 'epistemic_uncertainty'),
+                }))
+    if not rows:
+        print(f'No OOD results found for {experiment}'); return
+    ood = pd.concat(rows, ignore_index=True)
+    ood = ood[np.isfinite(ood['au']) & np.isfinite(ood['eu'])].reset_index(drop=True)
+    level_order = [lv for lv in levels if lv in set(ood['level'])]
+    ood['level'] = pd.Categorical(ood['level'], categories=level_order, ordered=True)
+    r_a = ood.groupby('method')['au'].rank(method='average', ascending=False)
+    r_e = ood.groupby('method')['eu'].rank(method='average', ascending=False)
+    ood['dominant_rank'] = np.select([r_a < r_e, r_e < r_a], ['A', 'E'], 'T')
+
+    keys = ['A', 'E', 'T']
+    colors = {'A': '#DD8452', 'E': '#55A868', 'T': '#9E9E9E'}
+    counts = pd.crosstab([ood['method'], ood['level']], ood['dominant_rank']).reindex(columns=keys, fill_value=0)
+    counts['n'] = counts.sum(axis=1)
+    counts = counts.reset_index()
+
+    plotted = [m for m in ood_methods if m in set(ood['method'])]
+    ncols = min(3, len(plotted))
+    nrows = int(np.ceil(len(plotted) / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(max(4.5, 0.55 * len(level_order)) * ncols, 3.6 * nrows),
+                             sharey=True, squeeze=False)
+    for ax, m in zip(axes.flat, plotted):
+        c = counts[counts['method'] == m].set_index('level').reindex(level_order)[keys + ['n']].fillna(0)
+        frac = c[keys].div(c['n'].replace(0, np.nan), axis=0)
+        frac = frac.loc[:, (frac > 0).any()]
+        frac.plot.bar(ax=ax, stacked=True, color=[colors[k] for k in frac.columns], width=0.85,
+                      edgecolor='white', linewidth=0.3, legend=False)
+        for container in ax.containers:
+            ax.bar_label(container, labels=[f'{w:.0%}' if w >= 0.08 else '' for w in container.datavalues],
+                         label_type='center', fontsize=6, color='white')
+        ax.set_xticklabels([f'{lv}\n(n={int(n)})' for lv, n in zip(c.index, c['n'])], rotation=45, ha='right', fontsize=7)
+        ax.set_ylim(0, 1)
+        ax.yaxis.set_major_formatter(plt.matplotlib.ticker.PercentFormatter(1.0))
+        ax.set_title(legend_map.get(m, m), fontsize=9)
+        ax.set_xlabel(XLABELS.get(experiment, 'OOD level'), fontsize=8)
+        ax.set_ylabel('Share of samples')
+    for ax in list(axes.flat)[len(plotted):]:
+        ax.set_visible(False)
+    handles = [plt.Rectangle((0, 0), 1, 1, color=colors[k]) for k in keys]
+    fig.legend(handles, ['Aleatoric', 'Epistemic', 'T (tie)'], title='Dominant rank',
+               loc='center left', bbox_to_anchor=(1.0, 0.5), frameon=False)
+    fig.suptitle(f'Dominant uncertainty rank per sample and OOD level ({experiment})')
+    sns.despine(fig=fig)
+    fig.tight_layout()
+    if save:
+        _save(fig, f'disentanglement_dominant_rank_per_level_{experiment}.pdf')
+    plt.show()
+    return counts
+
+
+def plot_pair_grid(experiments=('isic_age', 'isic_skin_tone'), normalize=True, average='weighted',
+                   title='MILK', save=True):
+    """2×4 figure: one row per experiment; columns aleatoric, epistemic, total uncertainty
+    (normalized, as in plot_combined_methods) and the prediction AUROC (pink background).
+    Each panel has its own legend; the uncertainty panels list each method's normalisation factor."""
+    missing = [e for e in experiments if e not in results]
+    if missing:
+        print(f'{missing} not available'); return
+    u_types = ['aleatoric_uncertainty', 'epistemic_uncertainty', 'total_uncertainty']
+    fig, axes = plt.subplots(len(experiments), 4, figsize=(20, 4.6 * len(experiments)), squeeze=False)
+    used = []
+    for r, exp in enumerate(experiments):
+        rd, order = results[exp], ORDERS[exp]
+        for c, u_type in enumerate(u_types):
+            ax = axes[r, c]
+            for m in _draw_utype_panel(ax, rd, order, u_type, normalize):
+                if m not in used:
+                    used.append(m)
+            ax.set_title(f'{u_type.split("_")[0].title()}\n({XLABELS.get(exp, exp)})', fontsize=10)
+            ax.set_xlabel(XLABELS.get(exp, exp), fontsize=9)
+            ax.set_ylabel('Normalized score' if normalize else 'Uncertainty score', fontsize=9)
+            ax.tick_params(axis='x', rotation=45, labelsize=7)
+            ax.legend(fontsize=5, loc='upper left')
+        ax = axes[r, 3]
+        plot_prediction_auroc(exp, average=average, save=False, ax=ax)
+        ax.set_title(f'AUC\n({XLABELS.get(exp, exp)})', fontsize=10)
+        ax.set_ylabel(f'Prediction AUROC ({PRED_AUROC_LABELS.get(average, average)})', fontsize=9)
+        ax.legend(fontsize=5, loc='lower left')
+    fig.suptitle(title, fontsize=14)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    if save:
+        _save(fig, f'pair_grid_{"_".join(experiments)}.pdf')
     plt.show()
 
 
@@ -1341,6 +1737,214 @@ def classification_sanity_check(experiment, save=True):
     if save:
         _save(fig, f'classification_sanity_{experiment}.pdf')
     plt.show()
+    return res
+
+
+PRED_AUROC_LABELS = {
+    'micro':    'micro one-vs-rest',
+    'weighted': 'prevalence-weighted one-vs-rest',
+    'macro':    'macro one-vs-rest',
+}
+
+
+def _prediction_auroc(d, average='micro', min_pos=1):
+    """One-vs-rest AUROC of the predicted class probabilities in one pickle.
+
+    Single-label (ground truth = class ids): class c vs. the rest, scored by P(c).
+    Multi-label (ground truth = (N, C) multi-hot): every label scored by its own probability.
+
+    average:
+      'micro'    - all (sample, class) pairs pooled into one ROC curve. Needs no per-class AUROC, so
+                   classes missing from a small level are no problem.
+      'weighted' - per-class AUROC weighted by the number of positives of that class in the split.
+      'macro'    - unweighted mean of the per-class AUROCs.
+    For 'weighted' / 'macro' only classes with at least *min_pos* positives and one negative in this
+    split are used (small OOD levels often miss some classes).
+    Returns (auroc, number of classes with at least one positive)."""
+    def raw(v):
+        return np.asarray(v.detach().cpu().numpy() if hasattr(v, 'numpy') else v)
+
+    probs = raw(d['predictions']).astype(float)
+    gt = raw(d['ground_truth'])
+    if probs.ndim != 2:
+        return np.nan, 0
+    if gt.ndim == 2 and gt.shape[1] > 1:
+        onehot = (gt > 0).astype(int)
+    else:
+        gt = gt.ravel().astype(int)
+        onehot = np.zeros_like(probs, dtype=int)
+        onehot[np.arange(len(gt)), gt] = 1
+    n_present = int((onehot.sum(axis=0) > 0).sum())
+
+    if average == 'micro':
+        y, s = onehot.ravel(), probs.ravel()
+        mask = np.isfinite(s)
+        y, s = y[mask], s[mask]
+        return (roc_auc_score(y, s) if 0 < y.sum() < len(y) else np.nan), n_present
+    if average not in ('weighted', 'macro'):
+        raise ValueError(f"average must be 'micro', 'weighted' or 'macro', got {average!r}")
+
+    aucs, weights = [], []
+    for c in range(probs.shape[1]):
+        y, s = onehot[:, c], probs[:, c]
+        mask = np.isfinite(s)
+        y, s = y[mask], s[mask]
+        if y.sum() >= min_pos and (y == 0).any():
+            aucs.append(roc_auc_score(y, s))
+            weights.append(y.sum())
+    if not aucs:
+        return np.nan, n_present
+    w = np.asarray(weights, float) if average == 'weighted' else None
+    return float(np.average(aucs, weights=w)), n_present
+
+
+def plot_prediction_auroc(experiment, average='micro', min_pos=1, show_id=True, save=True, ax=None):
+    """Prediction-task AUROC per OOD level, one line per method. *average*: 'micro' (default),
+    'weighted' or 'macro'; see _prediction_auroc.
+
+    Lines are the mean over runs with a ± sd band. The dashed grey line is the AUROC on the ID
+    validation set (mean over methods and runs; per method in the returned table), the dotted line
+    chance (0.5). Tick labels show the number of samples per level. Returns a long table
+    (Method, Run, Split, AUROC, N, classes used).
+
+    If *ax* is given, only the curves are drawn on it (no legend, saving or table) and the long
+    table is returned; used for composite figures.
+    """
+    if experiment not in results:
+        print(f'{experiment} not available'); return
+    rd = results[experiment]
+    order = ORDERS[experiment]
+    splits = (['ID'] if show_id else []) + order
+
+    rows = []
+    for method in methods['total_uncertainty']:
+        mdir = _method_dir(rd, method)
+        if mdir is None:
+            continue
+        for run_dir in _run_dirs(mdir):
+            for split in splits:
+                p = _split_pkl_path(run_dir, split)
+                if p is None:
+                    continue
+                d = load_pkl(p)
+                auroc, n_cls = _prediction_auroc(d, average=average, min_pos=min_pos)
+                rows.append({'Method': legend_map.get(method, method), 'Run': run_dir.name, 'Split': split,
+                             'AUROC': auroc, 'N': len(d['ground_truth']), 'Classes present': n_cls})
+    if not rows:
+        print(f'No prediction results found for {experiment}'); return
+    res = pd.DataFrame(rows)
+    levels = [lv for lv in order if lv in set(res['Split'])]
+    n_per_level = res.groupby('Split')['N'].first()
+
+    standalone = ax is None
+    if standalone:
+        fig, ax = plt.subplots(figsize=(max(8, len(levels) * 0.7), 5.5))
+    ax.set_facecolor('#FBE9EE')  # faded pink background for the performance (AUROC) plots
+    for label, g in res[res['Split'] != 'ID'].groupby('Method', sort=False):
+        per_run = g.pivot(index='Run', columns='Split', values='AUROC').reindex(columns=levels)
+        mean, sd = _mean_sd(per_run.values)
+        _plot_band(ax, levels, mean, sd, color=palette_dict.get(label), label=label, marker='o', ms=3)
+    id_res = res[res['Split'] == 'ID']['AUROC']
+    if show_id and id_res.notna().any():
+        ax.axhline(id_res.mean(), color='gray', ls='--', lw=1, label=f'ID validation (mean {id_res.mean():.2f})')
+   # ax.axhline(0.5, color='black', ls=':', lw=0.8, label='Chance')
+    ax.set_xticks(range(len(levels)))
+    ax.set_xticklabels([f'{lv}\n(n={int(n_per_level[lv])})' for lv in levels], rotation=45, ha='right', fontsize=8)
+    ax.set_xlabel(XLABELS.get(experiment, 'OOD level'))
+    ax.set_ylabel(f'Prediction AUROC ({PRED_AUROC_LABELS.get(average, average)})')
+    if not standalone:
+        return res
+    ax.set_title(f'Prediction-task AUROC per OOD level — {experiment}')
+    ax.legend(loc='center left', bbox_to_anchor=(1.01, 0.5), fontsize=7, frameon=False)
+    plt.tight_layout()
+    if save:
+        _save(fig, f'prediction_auroc_{average}_{experiment}.pdf')
+    plt.show()
+
+    table = res.groupby(['Method', 'Split'], sort=False)['AUROC'].mean().unstack('Split')
+    table = table.reindex(columns=[s for s in splits if s in table.columns])
+    try:
+        from IPython.display import display
+        display(table)
+    except ImportError:
+        print(table)
+    return res
+
+
+def plot_precision_recall(experiment, average='macro', show_id=True, save=True):
+    """Precision and recall of the hard predictions per OOD level (sklearn precision_score /
+    recall_score), one line per method, mean over runs ± sd.
+
+    average: passed to sklearn ('macro', 'weighted' or 'micro'). Only classes that occur in a
+    split are scored (labels=...), so a class missing from a small level does not count as 0.
+    Note for single-label data: 'micro' precision = 'micro' recall = accuracy, and 'weighted'
+    recall = accuracy too; 'macro' keeps every class equally important.
+    Multi-label (chest): each finding is scored as its own binary problem (present / absent).
+    Returns a long table (Method, Run, Split, Precision, Recall, N).
+    """
+    from sklearn.metrics import precision_score, recall_score
+
+    if experiment not in results:
+        print(f'{experiment} not available'); return
+    rd = results[experiment]
+    order = ORDERS[experiment]
+    splits = (['ID'] if show_id else []) + order
+
+    rows = []
+    for method in methods['total_uncertainty']:
+        mdir = _method_dir(rd, method)
+        if mdir is None:
+            continue
+        for run_dir in _run_dirs(mdir):
+            for split in splits:
+                p = _split_pkl_path(run_dir, split)
+                if p is None:
+                    continue
+                gt, pred, multilabel = _labels_and_preds(load_pkl(p))
+                labels = np.flatnonzero(gt.sum(axis=0) > 0) if multilabel else np.unique(gt)
+                if len(labels) == 0:
+                    prec = rec = np.nan          # e.g. 'no finding' level: no positives to score
+                else:
+                    kw = dict(labels=labels, average=average, zero_division=0)
+                    prec, rec = precision_score(gt, pred, **kw), recall_score(gt, pred, **kw)
+                rows.append({'Method': legend_map.get(method, method), 'Run': run_dir.name, 'Split': split,
+                             'Precision': prec, 'Recall': rec, 'N': len(gt)})
+    if not rows:
+        print(f'No prediction results found for {experiment}'); return
+    res = pd.DataFrame(rows)
+    levels = [lv for lv in order if lv in set(res['Split'])]
+    n_per_level = res.groupby('Split')['N'].first()
+    metrics = ['Precision', 'Recall']
+
+    fig, axes = plt.subplots(1, 2, figsize=(2 * max(6, len(levels) * 0.6), 5), sharey=True)
+    for ax, metric in zip(axes, metrics):
+        for label, g in res[res['Split'] != 'ID'].groupby('Method', sort=False):
+            per_run = g.pivot(index='Run', columns='Split', values=metric).reindex(columns=levels)
+            mean, sd = _mean_sd(per_run.values)
+            _plot_band(ax, levels, mean, sd, color=palette_dict.get(label), label=label, marker='o', ms=3)
+        id_vals = res.loc[res['Split'] == 'ID', metric]
+        if show_id and id_vals.notna().any():
+            ax.axhline(id_vals.mean(), color='gray', ls='--', lw=1, label=f'ID validation (mean {id_vals.mean():.2f})')
+        ax.set_xticks(range(len(levels)))
+        ax.set_xticklabels([f'{lv}\n(n={int(n_per_level[lv])})' for lv in levels], rotation=45, ha='right', fontsize=8)
+        ax.set_xlabel(XLABELS.get(experiment, 'OOD level'))
+        ax.set_title(f'{metric} ({average})')
+        ax.set_ylim(0, 1)
+    axes[0].set_ylabel('Score')
+    axes[-1].legend(loc='center left', bbox_to_anchor=(1.01, 0.5), fontsize=7, frameon=False)
+    fig.suptitle(f'Precision and recall per OOD level — {experiment}')
+    plt.tight_layout()
+    if save:
+        _save(fig, f'precision_recall_{average}_{experiment}.pdf')
+    plt.show()
+
+    table = res.groupby(['Method', 'Split'], sort=False)[metrics].mean().unstack('Split')
+    table = table.reindex(columns=pd.MultiIndex.from_product([metrics, [s for s in splits if s in set(res['Split'])]]))
+    try:
+        from IPython.display import display
+        display(table.round(3))
+    except ImportError:
+        print(table.round(3))
     return res
 
 

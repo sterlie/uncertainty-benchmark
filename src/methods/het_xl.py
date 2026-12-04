@@ -8,7 +8,6 @@ from omegaconf import OmegaConf
 
 from src.methods.method import Method
 from src.methods.method_factory import register_method
-from src.methods.utils import multi_label_uncertainty, multi_class_uncertainty
 from src.models.model_factory import ModelFactory
 
 
@@ -157,8 +156,7 @@ class HetXL(Method):
             logits = last_layer(pre_logits)
 
         logits_temperature = logits / self.temperature
-        variance = diagonal_std
-        # variance.mean(dim=1).unsqueeze(1).repeat(1, logits.shape[-1])
+        variance = diagonal_std ** 2 + (low_rank_cov ** 2).sum(dim=-1)  # [B, C | D] estimated variance: diagonal of Sigma = V V^T + diag(sigma^2)
         self.handle.remove()
         if return_mean:
             if return_variance:
@@ -256,7 +254,6 @@ class HetXL(Method):
         return self.model
 
     def train_model(self, train_loader, val_loader, **kwargs):
-        """Train HetXL end-to-end in the unified runner flow."""
         self.train_uncertainty_method(train_loader, val_loader)
 
     def inference(self, loader: torch.utils.data.DataLoader):
@@ -264,6 +261,7 @@ class HetXL(Method):
 
         predictions = []
         labels = []
+        variances = []
         with torch.no_grad():
             for inputs, targets in loader:
                 inputs = inputs.to(self.device)
@@ -271,32 +269,32 @@ class HetXL(Method):
                 preds, variance = self.run_model(inputs, return_mean=False, return_variance=True)
                 preds = preds if self.is_multilabel else F.softmax(preds, dim=2)
                 predictions.append(preds.cpu())
+                variances.append(variance.cpu())
                 labels.append(targets)
 
         predictions = torch.cat(predictions, dim=1)
         labels = torch.cat(labels, dim=0)
-        return predictions, labels
+        variances = torch.cat(variances, dim=0)  # [N, C] logit variance per class
+        return predictions, labels, variances
 
     def measure_uncertainty(self, loader: torch.utils.data.DataLoader):
-        predictions, ground_truth = self.inference(loader)
+        predictions, ground_truth, variance = self.inference(loader)
         predictions = predictions.to(self.device)
         ground_truth = ground_truth.to(self.device)
         mean_prediction = predictions.mean(dim=0)
 
         if self.is_multilabel:
             reduction = not bool(self.config.method.get('uncertainty_per_class', self.config.dataset.get('uncertainty_per_class', False)))
-            total_uncertainty, aleatoric_uncertainty, epistemic_uncertainty = multi_label_uncertainty(
-                predictions,
-                mean_prediction,
-                reduction=reduction,
-            )
             mean_prediction = torch.sigmoid(mean_prediction)
         else:
-            total_uncertainty, aleatoric_uncertainty, epistemic_uncertainty = multi_class_uncertainty(
-                predictions,
-                mean_prediction,
-                self.eps,
-            )
+            reduction = True
+
+        # Aleatoric uncertainty = the variance estimated by HET-XL.
+        aleatoric_uncertainty = variance.to(self.device)
+        if reduction or not self.use_het:
+            aleatoric_uncertainty = aleatoric_uncertainty.mean(dim=-1)
+        total_uncertainty = aleatoric_uncertainty
+        epistemic_uncertainty = torch.zeros_like(aleatoric_uncertainty)
 
         return {
             "predictions": mean_prediction,
