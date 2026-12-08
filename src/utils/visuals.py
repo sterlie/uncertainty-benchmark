@@ -127,11 +127,14 @@ legend_map = {
     'het_xl':                'HET-XL',
     'entropy':               'Entropy',
 }
+# Every method (used to find result dirs and for prediction-performance plots)
+ALL_METHODS = ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'het_xl', 'entropy']
+# Methods shown per uncertainty type. HET-XL only estimates aleatoric uncertainty (its noise
+# variance): its epistemic is all zeros, so it is left out of the epistemic and total plots.
 methods = {
-    # HET-XL only estimates aleatoric uncertainty (its noise variance); its epistemic is all zeros
     'epistemic_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu'],
     'aleatoric_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'het_xl', 'entropy'],
-    'total_uncertainty':     ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'het_xl', 'entropy'],
+    'total_uncertainty':     ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'entropy'],
 }
 palette_dict = dict(zip(legend_map.values(), sns.color_palette('tab10', len(legend_map))))
 U_COLORS = {
@@ -297,7 +300,7 @@ def plot_method_grid(experiment, u_types=None, save=True):
     rd        = results[experiment]
     order     = ORDERS[experiment]
     xlabel    = XLABELS[experiment]
-    available = [m for m in methods['total_uncertainty'] if (rd / m).is_dir()]
+    available = [m for m in ALL_METHODS if (rd / m).is_dir()]
 
     fig, axes = plt.subplots(2, 4, figsize=(24, 10), sharey=False)
     fig.suptitle(f'{experiment}  —  uncertainty by method', fontsize=14)
@@ -308,7 +311,7 @@ def plot_method_grid(experiment, u_types=None, save=True):
         for u_type in u_types:
             if method == 'entropy' and u_type != 'total_uncertainty':
                 continue
-            if method not in methods.get(u_type, methods['total_uncertainty']):
+            if method not in methods.get(u_type, ALL_METHODS):
                 continue
             for lv in order:
                 scores = _ood_samples(rd, method, lv, u_type)
@@ -347,7 +350,7 @@ def plot_distribution(experiment, save=True):
     rd        = results[experiment]
     order     = ORDERS[experiment]
     xlabel    = XLABELS[experiment]
-    available = [m for m in methods['total_uncertainty'] if (rd / m).is_dir()]
+    available = [m for m in ALL_METHODS if (rd / m).is_dir()]
     ref       = _run_dirs(rd / available[0])[0] if available else None
 
     if experiment.startswith('isic_'):
@@ -391,7 +394,7 @@ def plot_ood_auroc(experiment, u_type='epistemic_uncertainty', save=True):
         return
     order     = ORDERS[experiment]
     xlabel    = XLABELS[experiment]
-    m_list    = methods.get(u_type, methods['total_uncertainty'])
+    m_list    = methods.get(u_type, ALL_METHODS)
     available = [m for m in m_list if _method_dir(rd, m) is not None]
 
     fig, ax = plt.subplots(figsize=(max(8, len(order) * 0.7), 5))
@@ -460,7 +463,7 @@ def plot_misclassification_from_id(experiment, u_type='total_uncertainty', save=
     rd = results[experiment]
 
     rows = []
-    for method in methods.get(u_type, methods['total_uncertainty']):
+    for method in methods.get(u_type, ALL_METHODS):
         mdir = _method_dir(rd, method)
         if mdir is None:
             continue
@@ -516,14 +519,14 @@ def _method_dir(rd, m):
     return None
 
 
-def _amb_task_auroc_barplot(experiment, json_key, title, filename_prefix, save=True):
+def _amb_task_auroc_barplot(experiment, json_key, title, filename_prefix, save=True, header=None):
     """Shared helper: bar chart of a single AUROC field from amb_task_performance.json per method."""
     if experiment not in results:
         print(f'{experiment} not available'); return
     rd = results[experiment]
 
     rows = []
-    for m in methods['total_uncertainty']:
+    for m in methods.get(json_key.split('auroc_')[-1], ALL_METHODS):
         mdir = _method_dir(rd, m)
         if mdir is None:
             continue
@@ -536,17 +539,23 @@ def _amb_task_auroc_barplot(experiment, json_key, title, filename_prefix, save=T
             auroc = perf.get(json_key, float('nan'))
             rows.append({'Method': legend_map.get(m, m), 'Run': run_dir.name, 'AUROC': auroc})
 
+    _auroc_barplot(rows, experiment, title, filename_prefix, save, header=header)
+
+
+def _auroc_barplot(rows, experiment, title, filename_prefix, save=True, header=None):
+    """header: name shown before the title (default: the experiment name)."""
     if not rows:
-        print(f'No amb_task_performance.json results found for {experiment}'); return
+        print(f'No AUROC results found for {experiment}'); return
 
     res = pd.DataFrame(rows)
     fig, ax = plt.subplots(figsize=(10, 5))
+    ax.set_facecolor('#FBE9EE')  # faded pink background for performance (AUROC) plots
     sns.barplot(x='Method', y='AUROC', hue='Method', data=res, palette=palette_dict, legend=False,
                 errorbar='sd', capsize=0.2, ax=ax)
     ymin = min(0.4, max(0.0, res['AUROC'].min() - 0.05))
     ax.set_ylim(ymin, 1.0)
     ax.set_ylabel('AUROC')
-    ax.set_title(f'{experiment}  —  {title}')
+    ax.set_title(f'{header} - {title}' if header else f'{experiment}  —  {title}')
     ax.tick_params(axis='x', rotation=15)
     plt.tight_layout()
     if save:
@@ -554,16 +563,69 @@ def _amb_task_auroc_barplot(experiment, json_key, title, filename_prefix, save=T
     plt.show()
 
 
-def plot_misclassification_auroc(experiment, save=True):
+def _raw_np(x):
+    return np.asarray(x.detach().cpu().numpy() if hasattr(x, 'numpy') else x)
+
+
+def _miscls_rows_from_id(experiment):
+    """Per-run AUROC of total uncertainty for detecting misclassifications, computed from the ID
+    (valid) uncertainties; for tasks without amb_task_performance.json."""
+    rd = results[experiment]
+    rows = []
+    for m in methods['total_uncertainty']:
+        mdir = _method_dir(rd, m)
+        if mdir is None:
+            continue
+        for run_dir in _run_dirs(mdir):
+            p = run_dir / 'valid_uncertainties.pkl'
+            if not p.exists():
+                continue
+            data = load_pkl(p)
+            unc = _extract_uncertainty_array(data, m, 'total_uncertainty')
+            gt, pred = data.get('ground_truth'), data.get('predicted_labels')
+            if unc is None or gt is None or pred is None:
+                continue
+            # raw arrays: _to_np would average multilabel (N, C) labels into fractions
+            pred, gt = _raw_np(pred), _raw_np(gt)
+            probs = data.get('predictions')
+            if gt.ndim == 2 and probs is not None and _raw_np(probs).shape == gt.shape:
+                # multilabel: threshold the probabilities (TTA stores argmax predicted_labels)
+                pred = (_raw_np(probs) > 0.5).astype(int)
+            elif pred.ndim == 2 and gt.ndim == 1:    # (N, C) scores, class-index labels
+                pred = pred.argmax(axis=-1)
+            if pred.shape != gt.shape:
+                print(f'  {experiment}/{m}: predicted_labels {pred.shape} vs ground_truth {gt.shape}, skipped')
+                continue
+            miscls = pred.astype(int) != gt.astype(int)
+            if miscls.ndim > 1:                     # multilabel: any wrong label
+                miscls = miscls.any(axis=-1)
+            if len(unc) != len(miscls) or len(np.unique(miscls)) < 2:
+                continue
+            rows.append({'Method': legend_map.get(m, m), 'Run': run_dir.name,
+                         'AUROC': _finite_auroc(miscls.astype(int), unc)})
+    return rows
+
+
+def plot_misclassification_auroc(experiment, save=True, header=None):
     """Bar chart — AUROC of total predictive uncertainty for detecting misclassifications
-    of the underlying model, per method."""
-    _amb_task_auroc_barplot(
-        experiment,
-        json_key='miscls_auroc_total_uncertainty',
-        title='Misclassification detection (total uncertainty)',
-        filename_prefix='misclassification_auroc',
-        save=save,
+    of the underlying model, per method. Works for every task: reads amb_task_performance.json
+    when present, otherwise computes the AUROC from the ID uncertainties."""
+    if experiment not in results:
+        print(f'{experiment} not available'); return
+    rd = results[experiment]
+    has_json = any(
+        (run_dir / 'amb_task_performance.json').exists()
+        for m in methods['total_uncertainty'] if (mdir := _method_dir(rd, m)) is not None
+        for run_dir in _run_dirs(mdir)
     )
+    title = 'misclassification detection (total uncertainty)' if header else \
+        'Misclassification detection (total uncertainty)'
+    if has_json:
+        _amb_task_auroc_barplot(experiment, 'miscls_auroc_total_uncertainty', title,
+                                'misclassification_auroc', save=save, header=header)
+    else:
+        _auroc_barplot(_miscls_rows_from_id(experiment), experiment, title,
+                       'misclassification_auroc', save=save, header=header)
 
 
 def plot_ambiguity_auroc(experiment, save=True):
@@ -591,7 +653,7 @@ def plot_ambiguity_lines(experiment, save=True):
     fig, axes = plt.subplots(1, 3, figsize=(17, 5), sharey=False)
     fig.suptitle(f'{experiment}  —  mean uncertainty by ambiguity', fontsize=14)
     for ax, u_type in zip(axes, u_types):
-        for method in methods.get(u_type, methods['total_uncertainty']):
+        for method in methods.get(u_type, ALL_METHODS):
             mdir = _method_dir(rd, method)
             if mdir is None:
                 continue
@@ -622,6 +684,73 @@ def plot_ambiguity_lines(experiment, save=True):
     plt.show()
 
 
+def _amb_majority_labels(run_dir, experiment, gt):
+    """Majority-vote labels saved by the ambiguity task (amb_majority_labels.npy). Without that
+    file only CheXpert can be rebuilt: its uncertain label (-1) -> 0, so majority == (gt == 1).
+    VinDr needs the radiologist fractions, which the saved results do not keep."""
+    p = run_dir / 'amb_majority_labels.npy'
+    if p.exists():
+        return np.load(p)
+    if experiment.startswith('chexpert'):
+        return (gt == 1).astype(np.float32)
+    return None
+
+
+def plot_ambiguity_prediction_auroc(experiment, average='weighted', header=None, save=True):
+    """Prediction AUROC of the not-ambiguous (0) and ambiguous (1) images, one line per method.
+    An image is ambiguous when any of its labels is (-1 in amb_task_results.pkl). The "true"
+    class is the majority vote (raw >= 0.5; CheXpert's uncertain -> 0). Band = ± sd across runs."""
+    if experiment not in results:
+        print(f'{experiment} not available'); return
+    rd = results[experiment]
+    groups = ['Not ambiguous (0)', 'Ambiguous (1)']
+    rows, missing = [], []
+    for method in ALL_METHODS:
+        mdir = _method_dir(rd, method)
+        if mdir is None:
+            continue
+        for run_dir in _run_dirs(mdir):
+            p = run_dir / 'amb_task_results.pkl'
+            if not p.exists():
+                continue
+            res = load_pkl(p)
+            probs = np.concatenate([_raw_np(r['predictions']) for r in res], axis=0)
+            gt = np.concatenate([_raw_np(r['ground_truth']) for r in res], axis=0)
+            majority = _amb_majority_labels(run_dir, experiment, gt)
+            if majority is None or majority.shape != gt.shape:
+                missing.append(f'{method}/{run_dir.name}'); continue
+            amb = (gt == -1).any(axis=-1)
+            for g, mask in zip(groups, (~amb, amb)):
+                auroc, _ = _prediction_auroc({'predictions': probs[mask], 'ground_truth': majority[mask]},
+                                             average=average)
+                rows.append({'Method': legend_map.get(method, method), 'Run': run_dir.name,
+                             'Group': g, 'AUROC': auroc, 'N': int(mask.sum())})
+    if missing:
+        print(f'{experiment}: no amb_majority_labels.npy for {missing}; rerun the ambiguity task to save them')
+    if not rows:
+        print(f'No ambiguity prediction results for {experiment}'); return
+
+    res = pd.DataFrame(rows)
+    n = res.groupby('Group')['N'].first()
+    fig, ax = plt.subplots(figsize=(7, 5))
+    ax.set_facecolor('#FBE9EE')  # faded pink background for performance (AUROC) plots
+    for label, g in res.groupby('Method', sort=False):
+        per_run = g.pivot(index='Run', columns='Group', values='AUROC').reindex(columns=groups)
+        mean, sd = _mean_sd(per_run.values)
+        _plot_band(ax, groups, mean, sd, color=palette_dict.get(label), label=label, marker='o', ms=4)
+    ax.set_xticks(range(len(groups)))
+    ax.set_xticklabels([f'{g}\n(n={int(n[g])})' for g in groups])
+    ax.set_xlim(-0.3, 1.3)
+    ax.set_ylabel(f'Prediction {PRED_AUROC_LABELS.get(average, average)}')
+    ax.set_title(f'{header or experiment} - prediction performance by ambiguity (majority vote)')
+    ax.legend(loc='center left', bbox_to_anchor=(1.01, 0.5), fontsize=7, frameon=False)
+    plt.tight_layout()
+    if save:
+        _save(fig, f'ambiguity_prediction_auroc_{average}_{experiment}.pdf')
+    plt.show()
+    return res
+
+
 _STYLE_ALPHA = {'-': 1.0, '--': 0.33, ':': 0.33}  # fade dashed (epistemic) and dotted (total) lines
 
 
@@ -638,7 +767,7 @@ def plot_ambiguity_lines_combined(experiment, save=True):
 
     curves = {u: {} for u in styles}
     for u_type in styles:
-        for method in methods.get(u_type, methods['total_uncertainty']):
+        for method in methods.get(u_type, ALL_METHODS):
             mdir = _method_dir(rd, method)
             if mdir is None:
                 continue
@@ -671,7 +800,7 @@ def plot_ambiguity_lines_combined(experiment, save=True):
     ax.set_ylabel('Normalized mean uncertainty')
     ax.set_title(f'{experiment}  —  uncertainty by ambiguity (normalized per type)')
 
-    present = [m for m in methods['total_uncertainty']
+    present = [m for m in ALL_METHODS
                if any(m in curves[u] for u in styles)]
     method_handles = [plt.Line2D([], [], color=palette_dict.get(legend_map.get(m, m)), lw=2,
                                  label=legend_map.get(m, m)) for m in present]
@@ -695,7 +824,7 @@ def _amb_task_auroc_compare_barplot(exp1, exp2, col1, col2, json_key, title, fil
         if exp not in results:
             print(f'{exp} not available'); continue
         rd = results[exp]
-        for m in methods['total_uncertainty']:
+        for m in methods.get(json_key.split('auroc_')[-1], ALL_METHODS):
             mdir = _method_dir(rd, m)
             if mdir is None:
                 continue
@@ -993,7 +1122,7 @@ def _draw_utype_panel(ax, rd, order, u_type, normalize):
         'entropy': {'total_uncertainty'},
         'TTA':     {'aleatoric_uncertainty', 'total_uncertainty'},
     }
-    m_list    = methods.get(u_type, methods['total_uncertainty'])
+    m_list    = methods.get(u_type, ALL_METHODS)
     m_list    = [m for m in m_list if u_type in allowed_u_types.get(m, {u_type})]
     available = [m for m in m_list if _method_dir(rd, m) is not None]
     for method in available:
@@ -1062,7 +1191,7 @@ def _draw_combined_single(ax, experiment, normalize=True, u_types=None, title=No
     for u_type, ls in styles.items():
         if len(styles) == 1:
             ls = '-'  # a single uncertainty type needs no line style to tell types apart
-        m_list = [m for m in methods.get(u_type, methods['total_uncertainty'])
+        m_list = [m for m in methods.get(u_type, ALL_METHODS)
                   if u_type in allowed_u_types.get(m, {u_type}) and _method_dir(rd, m) is not None]
         for method in m_list:
             ys, sds = zip(*(_ood_mean_sd(rd, method, lv, u_type) for lv in order))
@@ -1164,7 +1293,7 @@ def plot_uncertainty_single(experiment, u_type='aleatoric_uncertainty', normaliz
     fig, ax = plt.subplots(figsize=(max(7, len(order) * 0.9), 5.5))
     if experiment.endswith('_amb'):
         rd = results[experiment]
-        for method in methods.get(u_type, methods['total_uncertainty']):
+        for method in methods.get(u_type, ALL_METHODS):
             mdir = _method_dir(rd, method)
             if mdir is None:
                 continue
@@ -1304,7 +1433,7 @@ def plot_pair_grid(experiments=('isic_age', 'isic_skin_tone'), normalize=True, a
         ax = axes[r, 3]
         plot_prediction_auroc(exp, average=average, save=False, ax=ax)
         ax.set_title(f'AUC\n({XLABELS.get(exp, exp)})', fontsize=10)
-        ax.set_ylabel(f'Prediction AUROC ({PRED_AUROC_LABELS.get(average, average)})', fontsize=9)
+        ax.set_ylabel(f'Prediction {PRED_AUROC_LABELS.get(average, average)}', fontsize=9)
         ax.legend(fontsize=5, loc='lower left')
     fig.suptitle(title, fontsize=14)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
@@ -1359,7 +1488,7 @@ def plot_delta_methods(experiment, sharey=True, save=True):
     fig.suptitle(f'{experiment}  —  uncertainty delta to validation set (normalized)', fontsize=14)
 
     for ax, u_type in zip(axes, u_types):
-        m_list    = methods.get(u_type, methods['total_uncertainty'])
+        m_list    = methods.get(u_type, ALL_METHODS)
         available = [m for m in m_list if _method_dir(rd, m) is not None]
         for method in available:
             deltas = _delta_run_values(rd, method, order, u_type)
@@ -1401,7 +1530,7 @@ def isic_bin_plot(experiment, focus_label=None, save=True):
     rd        = results[experiment]
     order     = ORDERS[experiment]
     xlabel    = XLABELS[experiment]
-    available = [m for m in methods['total_uncertainty'] if (rd / m).is_dir()]
+    available = [m for m in ALL_METHODS if (rd / m).is_dir()]
     ref       = available[0] if available else None
 
     if ref is None:
@@ -1547,7 +1676,7 @@ def chest_bin_plot(experiment, data_root=None, save=True):
 
     if not counts:
         # VinDr or CSV not available: fall back to pkl
-        available = [m for m in methods['total_uncertainty'] if (rd / m).is_dir()]
+        available = [m for m in ALL_METHODS if (rd / m).is_dir()]
         ref = available[0] if available else None
         if ref is None:
             print('No method results found'); return
@@ -1584,7 +1713,7 @@ def plot_auroc_line(experiment, u_type='epistemic_uncertainty', save=True):
     order = ORDERS[experiment]
 
     fig, ax = plt.subplots(figsize=(max(8, len(order) * 0.7), 6))
-    for method in methods.get(u_type, methods['total_uncertainty']):
+    for method in methods.get(u_type, ALL_METHODS):
         mdir = _method_dir(rd, method)
         if mdir is None:
             continue
@@ -1666,7 +1795,7 @@ def classification_sanity_check(experiment, save=True):
     splits = ['ID'] + ORDERS[experiment]
 
     rows, baseline = [], {}
-    for method in methods['total_uncertainty']:
+    for method in ALL_METHODS:
         mdir = _method_dir(rd, method)
         if mdir is None:
             continue
@@ -1741,9 +1870,9 @@ def classification_sanity_check(experiment, save=True):
 
 
 PRED_AUROC_LABELS = {
-    'micro':    'micro one-vs-rest',
-    'weighted': 'prevalence-weighted one-vs-rest',
-    'macro':    'macro one-vs-rest',
+    'micro':    'AUC (micro-avg., OvR)',
+    'weighted': 'AUC (prevalence-weighted OvR)',
+    'macro':    'AUC (macro-avg., OvR)',
 }
 
 
@@ -1817,7 +1946,7 @@ def plot_prediction_auroc(experiment, average='micro', min_pos=1, show_id=True, 
     splits = (['ID'] if show_id else []) + order
 
     rows = []
-    for method in methods['total_uncertainty']:
+    for method in ALL_METHODS:
         mdir = _method_dir(rd, method)
         if mdir is None:
             continue
@@ -1845,16 +1974,16 @@ def plot_prediction_auroc(experiment, average='micro', min_pos=1, show_id=True, 
         mean, sd = _mean_sd(per_run.values)
         _plot_band(ax, levels, mean, sd, color=palette_dict.get(label), label=label, marker='o', ms=3)
     id_res = res[res['Split'] == 'ID']['AUROC']
-    if show_id and id_res.notna().any():
-        ax.axhline(id_res.mean(), color='gray', ls='--', lw=1, label=f'ID validation (mean {id_res.mean():.2f})')
-   # ax.axhline(0.5, color='black', ls=':', lw=0.8, label='Chance')
+   # if show_id and id_res.notna().any():
+        #ax.axhline(id_res.mean(), color='gray', ls='--', lw=1, label=f'ID validation (mean {id_res.mean():.2f})')
+    # ax.axhline(0.5, color='black', ls=':', lw=0.8, label='Chance')
     ax.set_xticks(range(len(levels)))
     ax.set_xticklabels([f'{lv}\n(n={int(n_per_level[lv])})' for lv in levels], rotation=45, ha='right', fontsize=8)
     ax.set_xlabel(XLABELS.get(experiment, 'OOD level'))
-    ax.set_ylabel(f'Prediction AUROC ({PRED_AUROC_LABELS.get(average, average)})')
+    ax.set_ylabel(f'Prediction {PRED_AUROC_LABELS.get(average, average)}')
     if not standalone:
         return res
-    ax.set_title(f'Prediction-task AUROC per OOD level — {experiment}')
+    ax.set_title(f'{experiment}')
     ax.legend(loc='center left', bbox_to_anchor=(1.01, 0.5), fontsize=7, frameon=False)
     plt.tight_layout()
     if save:
@@ -1891,7 +2020,7 @@ def plot_precision_recall(experiment, average='macro', show_id=True, save=True):
     splits = (['ID'] if show_id else []) + order
 
     rows = []
-    for method in methods['total_uncertainty']:
+    for method in ALL_METHODS:
         mdir = _method_dir(rd, method)
         if mdir is None:
             continue
@@ -1960,7 +2089,7 @@ def plot_confusion_matrices(experiment, split='ID', normalize=True, save=True):
     rd = results[experiment]
 
     cms, multilabel = {}, False
-    for method in methods['total_uncertainty']:
+    for method in ALL_METHODS:
         mdir = _method_dir(rd, method)
         if mdir is None:
             continue
