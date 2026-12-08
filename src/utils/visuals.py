@@ -128,12 +128,11 @@ legend_map = {
     'entropy':               'Entropy',
 }
 # Every method (used to find result dirs and for prediction-performance plots)
-ALL_METHODS = ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'het_xl', 'entropy']
-# Methods shown per uncertainty type. HET-XL only estimates aleatoric uncertainty (its noise
-# variance): its epistemic is all zeros, so it is left out of the epistemic and total plots.
+ALL_METHODS = ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'entropy']
+# Methods shown per uncertainty type. HET-XL is excluded from all plots.
 methods = {
     'epistemic_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu'],
-    'aleatoric_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'het_xl', 'entropy'],
+    'aleatoric_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA'],
     'total_uncertainty':     ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'entropy'],
 }
 palette_dict = dict(zip(legend_map.values(), sns.color_palette('tab10', len(legend_map))))
@@ -549,7 +548,7 @@ def _auroc_barplot(rows, experiment, title, filename_prefix, save=True, header=N
 
     res = pd.DataFrame(rows)
     fig, ax = plt.subplots(figsize=(10, 5))
-    ax.set_facecolor('#FBE9EE')  # faded pink background for performance (AUROC) plots
+    #ax.set_facecolor('#FBE9EE')  # faded pink background for performance (AUROC) plots
     sns.barplot(x='Method', y='AUROC', hue='Method', data=res, palette=palette_dict, legend=False,
                 errorbar='sd', capsize=0.2, ax=ax)
     ymin = min(0.4, max(0.0, res['AUROC'].min() - 0.05))
@@ -626,6 +625,48 @@ def plot_misclassification_auroc(experiment, save=True, header=None):
     else:
         _auroc_barplot(_miscls_rows_from_id(experiment), experiment, title,
                        'misclassification_auroc', save=save, header=header)
+
+
+def _miscls_rows(experiment):
+    """Per-run misclassification-detection AUROC rows (Method, Run, AUROC) for any experiment."""
+    rd = results[experiment]
+    rows = []
+    for m in methods['total_uncertainty']:
+        mdir = _method_dir(rd, m)
+        if mdir is None:
+            continue
+        for run_dir in _run_dirs(mdir):
+            perf_path = run_dir / 'amb_task_performance.json'
+            if perf_path.exists():
+                with open(perf_path) as f:
+                    auroc = json.load(f).get('miscls_auroc_total_uncertainty', float('nan'))
+                rows.append({'Method': legend_map.get(m, m), 'Run': run_dir.name, 'AUROC': auroc})
+    return rows or _miscls_rows_from_id(experiment)
+
+
+def miscls_auroc_table(experiments, name, save=True):
+    """Table of misclassification-detection AUROC (total uncertainty), mean ± sd over runs.
+    Columns = methods, rows = datasets. `experiments` maps row label -> experiment name.
+    Saved as <PLOTS_DIR>/<SAVE_SUBDIR>/<name>.csv."""
+    cols = [legend_map.get(m, m) for m in methods['total_uncertainty']]
+    table = pd.DataFrame(index=list(experiments), columns=cols, dtype=object)
+    for label, exp in experiments.items():
+        if exp not in results:
+            print(f'{exp} not available'); continue
+        res = pd.DataFrame(_miscls_rows(exp))
+        if res.empty:
+            continue
+        for method, g in res.groupby('Method'):
+            sd = g['AUROC'].std(ddof=1) if len(g) > 1 else 0.0
+            table.loc[label, method] = f"{g['AUROC'].mean():.3f}"
+    table = table.fillna('–')
+    table.index.name = 'Dataset'
+    print(f'\n{name}\n{table.to_string()}')
+    if save:
+        out = PLOTS_DIR / SAVE_SUBDIR if SAVE_SUBDIR is not None else PLOTS_DIR
+        out.mkdir(parents=True, exist_ok=True)
+        table.to_csv(out / f'{name}.csv')
+    return table
 
 
 def plot_ambiguity_auroc(experiment, save=True):
@@ -705,7 +746,7 @@ def plot_ambiguity_prediction_auroc(experiment, average='weighted', header=None,
     rd = results[experiment]
     groups = ['Not ambiguous (0)', 'Ambiguous (1)']
     rows, missing = [], []
-    for method in ALL_METHODS:
+    for method in methods['aleatoric_uncertainty']:
         mdir = _method_dir(rd, method)
         if mdir is None:
             continue
@@ -733,7 +774,7 @@ def plot_ambiguity_prediction_auroc(experiment, average='weighted', header=None,
     res = pd.DataFrame(rows)
     n = res.groupby('Group')['N'].first()
     fig, ax = plt.subplots(figsize=(7, 5))
-    ax.set_facecolor('#FBE9EE')  # faded pink background for performance (AUROC) plots
+   # ax.set_facecolor('#FBE9EE')  # faded pink background for performance (AUROC) plots
     for label, g in res.groupby('Method', sort=False):
         per_run = g.pivot(index='Run', columns='Group', values='AUROC').reindex(columns=groups)
         mean, sd = _mean_sd(per_run.values)
@@ -1258,9 +1299,10 @@ def plot_epistemic(experiments=('isic_age', 'isic_skin_tone'), normalize=True, s
         ax.legend(fontsize=5, loc='upper right')
     for ax in np.atleast_1d(axes)[1:]:
         ax.set_ylabel('')
-    np.atleast_1d(axes)[0].set_ylabel(f'{u_type.split("_")[0].title()} uncertainty')
+    np.atleast_1d(axes)[0].set_ylabel('Normalized Uncertainty Score')
     fig.suptitle(f'{title}', fontsize=14)
     plt.tight_layout()
+    ax.set_ylim(0,1)
     if save:
         suffix = '_normalized' if normalize else ''
         subfolder = 'normalized_plots' if normalize else 'not_normalized_plots'
@@ -1320,11 +1362,13 @@ def plot_uncertainty_single(experiment, u_type='aleatoric_uncertainty', normaliz
         ax.set_xticklabels(['Not ambiguous (0)', 'Ambiguous (1)'] if len(order) == 2 else order)
         ax.set_xlabel(XLABELS[experiment])
         ax.set_ylabel('Normalized Uncertainty Score' if normalize else 'Uncertainty Score')
+        ax.set_ylim(0,1)
     else:
         _draw_combined_single(ax, experiment, normalize, u_types=(u_type,), title='', show_factors=True)
-    ax.set_ylabel(f'{u_type.split("_")[0].title()} uncertainty')
+    ax.set_ylabel('Normalized Uncertainty Score')
     ax.legend(fontsize=7, loc='upper left')
     ax.set_title(experiment if title is None else title)
+    ax.set_ylim(0,1)
     plt.tight_layout()
     if save:
         suffix = '_normalized' if normalize else ''
@@ -1927,7 +1971,8 @@ def _prediction_auroc(d, average='micro', min_pos=1):
     return float(np.average(aucs, weights=w)), n_present
 
 
-def plot_prediction_auroc(experiment, average='micro', min_pos=1, show_id=True, save=True, ax=None):
+def plot_prediction_auroc(experiment, average='micro', min_pos=1, show_id=True, save=True, ax=None,
+                          exclude=()):
     """Prediction-task AUROC per OOD level, one line per method. *average*: 'micro' (default),
     'weighted' or 'macro'; see _prediction_auroc.
 
@@ -1937,7 +1982,7 @@ def plot_prediction_auroc(experiment, average='micro', min_pos=1, show_id=True, 
     (Method, Run, Split, AUROC, N, classes used).
 
     If *ax* is given, only the curves are drawn on it (no legend, saving or table) and the long
-    table is returned; used for composite figures.
+    table is returned; used for composite figures. *exclude* lists method keys to leave out.
     """
     if experiment not in results:
         print(f'{experiment} not available'); return
@@ -1946,7 +1991,7 @@ def plot_prediction_auroc(experiment, average='micro', min_pos=1, show_id=True, 
     splits = (['ID'] if show_id else []) + order
 
     rows = []
-    for method in ALL_METHODS:
+    for method in [m for m in ALL_METHODS if m not in exclude]:
         mdir = _method_dir(rd, method)
         if mdir is None:
             continue
@@ -1968,7 +2013,7 @@ def plot_prediction_auroc(experiment, average='micro', min_pos=1, show_id=True, 
     standalone = ax is None
     if standalone:
         fig, ax = plt.subplots(figsize=(max(8, len(levels) * 0.7), 5.5))
-    ax.set_facecolor('#FBE9EE')  # faded pink background for the performance (AUROC) plots
+    #ax.set_facecolor('#FBE9EE')  # faded pink background for the performance (AUROC) plots
     for label, g in res[res['Split'] != 'ID'].groupby('Method', sort=False):
         per_run = g.pivot(index='Run', columns='Split', values='AUROC').reindex(columns=levels)
         mean, sd = _mean_sd(per_run.values)
@@ -1978,9 +2023,9 @@ def plot_prediction_auroc(experiment, average='micro', min_pos=1, show_id=True, 
         #ax.axhline(id_res.mean(), color='gray', ls='--', lw=1, label=f'ID validation (mean {id_res.mean():.2f})')
     # ax.axhline(0.5, color='black', ls=':', lw=0.8, label='Chance')
     ax.set_xticks(range(len(levels)))
-    ax.set_xticklabels([f'{lv}\n(n={int(n_per_level[lv])})' for lv in levels], rotation=45, ha='right', fontsize=8)
+    ax.set_xticklabels([f'{lv}\n(n={int(n_per_level[lv])})' for lv in levels], rotation=90, ha='right', fontsize=10)
     ax.set_xlabel(XLABELS.get(experiment, 'OOD level'))
-    ax.set_ylabel(f'Prediction {PRED_AUROC_LABELS.get(average, average)}')
+    ax.set_ylabel(f'Prediction AUC')
     if not standalone:
         return res
     ax.set_title(f'{experiment}')
