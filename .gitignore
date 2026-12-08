@@ -5,10 +5,13 @@ uq
 /outputs/
 /results
 /results2
+/results_old
+/results_itt1
 /models/
-src/plots
 /Morpho-MNIST/
 /swa_gaussian/
 /uncertainty-benchmark.code-workspace
-
+/plots_updated
+/results_
 __pycache__
+src/plots
