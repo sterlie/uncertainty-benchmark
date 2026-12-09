@@ -44,8 +44,8 @@ Each experiment config sets `distortion_pattern`, which controls what evaluation
 
 | Pattern type | Example values | What runs |
 |---|---|---|
-| **Severity distortion** | `blur`, `fracture`, `thinning` | Uncertainty measured per severity level → mean per level in `uncertainties_summary.json` (raw scores in `ood_uncertainty_<level>.pkl`) |
-| **Subgroup shift** | `by_age`, `by_gender`, `by_disease_count`, `age`, `drop`, `hair`, `ink`, `skin_tone`, `resolution` | OOD detection between demographic/attribute subgroups → OOD-detection AUROC, mean ± sd uncertainty per subgroup and misclassification AUROC, saved to `ood_subgroup_performance.json` |
+| **Severity distortion** | `blur`, `fracture`| Uncertainty measured per severity level → mean per level in `uncertainties_summary.json` (raw scores in `ood_uncertainty_<level>.pkl`) |
+| **Subgroup shift** | `by_age`, `by_disease_count`, `age`, `skin_tone`, `resolution` | OOD detection between demographic/attribute subgroups → OOD-detection AUROC, mean ± sd uncertainty per subgroup and misclassification AUROC, saved to `ood_subgroup_performance.json` |
 | **Ambiguity** | `amb` | Uncertainty compared between clearly-labelled and ambiguously-labelled samples |
 
 ## Environment Setup
@@ -121,10 +121,9 @@ Experiments are organised by dataset:
 
 | Dataset | Experiment key | Description |
 |---|---|---|
-| ISIC | `isic_hair` | Hair artefact |
 | ISIC | `isic_age` | Patient age shift |
 | ISIC | `isic_skin_tone` | Skin tone shift |
-| ISIC | `isic_resolution` | Lower effective resolution (downsample ×2–×16, upsample back to 224px); trains its own models on mixed-resolution images, saved under `models/isic/resolution/` |
+| ISIC | `isic_resolution` | Lower effective resolution (downsample ×2–×16, upsample back to 224px); trains its own models on mixed-resolution images, saved under `models/isic/resolution`
 | MNIST | `mnist_blur` | Gaussian blur |
 | MNIST | `mnist_fracture` | Morphological fracture |
 | CheXpert | `chexpert_age` | Age subgroup shift |
@@ -149,16 +148,13 @@ make run-experiment DATASET=isic EXPERIMENT=isic_drop METHOD=all_methods  # run 
 
 ```bash
 # ISIC examples (full dataset)     
-make run-isic  EXPERIMENT=isic_ink             MODEL=EfficientNet       METHOD=all_methods
-make run-isic  EXPERIMENT=isic_hair            MODEL=EfficientNet       METHOD=all_methods
 make run-isic  EXPERIMENT=isic_age             MODEL=EfficientNet       METHOD=all_methods  TRAIN_SUBSET=50 TEST_SUBSET=10
 make run-isic  EXPERIMENT=isic_skin_tone       MODEL=EfficientNet       METHOD=all_methods
-make run-isic  EXPERIMENT=isic_resolution      MODEL=EfficientNet       METHOD=all_methods
+make run-isic  EXPERIMENT=isic_resolution      MODEL=EfficientNet       METHOD=all_methods 
 
 # MNIST examples (full dataset)
 make run-mnist EXPERIMENT=mnist_blur     MODEL=mlp METHOD='laplace_approximation'       OPTIMIZER=sgd TRAIN_SUBSET=50 TEST_SUBSET=10
 make run-mnist EXPERIMENT=mnist_fracture MODEL=mlp METHOD='swag'       OPTIMIZER=sgd 
-make run-mnist EXPERIMENT=mnist_thinning MODEL=mlp METHOD=all_methods       OPTIMIZER=sgd 
 
 # CheXpert / NIH / VinDr examples (full dataset)
 make run-chexpert   EXPERIMENT=chexpert_age       MODEL=DenseNet      METHOD=all_methods   OPTIMIZER=adam 
