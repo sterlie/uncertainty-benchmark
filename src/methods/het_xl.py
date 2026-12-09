@@ -162,12 +162,21 @@ class HetXL(Method):
         else:
             # noise on the features, passed through the last layer W: Var(logits) = diag(W Sigma W^T)
             W = last_layer.weight  # [C, D]
-            WV = torch.einsum("cd,bdr->bcr", W, low_rank_cov)  # [B, C, R]
+            WV = torch.einsum("cd, bdr -> bcr", W, low_rank_cov)  # [B, C, R]
             variance = (WV ** 2).sum(-1) + (diagonal_std ** 2) @ (W ** 2).T  # [B, C]
-        variance = variance / self.temperature ** 2
 
+        variance = variance / self.temperature ** 2
         logits_temperature = logits / self.temperature
         self.handle.remove()
+
+        mean_logits = logits_temperature.mean(dim=1)
+        if self.is_multilabel:
+            p = torch.sigmoid(mean_logits)
+            variance = (p * (1 - p)).square() * variance
+        else:
+            p = torch.softmax(mean_logits, dim=-1)
+            variance = p.square() * ((1 - 2 * p) * variance + (p.square() * variance).sum(-1, keepdim=True))
+
         if return_mean:
             if return_variance:
                 return logits_temperature.mean(dim=1), variance
