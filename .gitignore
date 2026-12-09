@@ -2,6 +2,7 @@
 uq
 /data/
 /docs/
+src/plots
 /outputs/
 /results
 /results2
@@ -14,4 +15,4 @@ uq
 /plots_updated
 /results_
 __pycache__
-src/plots
+src/.DS_Store

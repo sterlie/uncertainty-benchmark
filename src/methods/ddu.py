@@ -116,30 +116,6 @@ def gmm_forward(method, net, gaussians_model, data_B_X):
         log_probs_B_Y = gaussians_model.log_prob(features_B_Z[:, None, :])
     return logits_B_Z, log_probs_B_Y, features_B_Z
 
-
-#def gmm_evaluate(net, gaussians_model, loader, device, num_classes, storage_device):
-#    num_samples = len(loader.dataset)
-#    logits_N_C = torch.empty((num_samples, num_classes), dtype=torch.float, device=storage_device)
-#    labels_N = torch.empty(num_samples, dtype=torch.int, device=storage_device)
-#
-#    with torch.no_grad():
-#        start = 0
-#        for data, label in tqdm(loader):
-#            data = data.to(device)
-#            label = label.to(device)
-#
-#            label = label.squeeze(1).long() if label.ndim == 2 else label.long()
-#
-#            _, logit_B_C, _ = gmm_forward(net, gaussians_model, data)
-#
-#            end = start + len(data)
-#            logits_N_C[start:end].copy_(logit_B_C, non_blocking=True)
-#            labels_N[start:end].copy_(label, non_blocking=True)
-#            start = end
-#
-#    return logits_N_C, labels_N
-
-
 def gmm_get_logits(gmm, embeddings):
     log_probs_B_Y = gmm.log_prob(embeddings[:, None, :])
     return log_probs_B_Y

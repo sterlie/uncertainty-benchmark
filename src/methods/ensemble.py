@@ -251,7 +251,6 @@ class Ensemble(Method):
             if self.is_multilabel:
                 total_uncertainty, aleatoric_uncertainty, epistemic_uncertainty = multi_label_uncertainty(
                     all_probs,
-                    predictive_probs,
                     reduction=not self.uncertainty_per_class,
                     sigmoid=False,
                     eps=self.eps,

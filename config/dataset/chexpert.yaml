@@ -47,9 +47,9 @@ population_division: by_gender
 alternate_population_division: null
 
 age_lower: 30
-age_upper: 85
+age_upper: 80
 
-disease_count_threshold: 1
+disease_count_threshold: 3
 
 # Train/val/test split ratios (patient-level)
 train_ratio: 0.6

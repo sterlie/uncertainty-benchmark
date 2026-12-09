@@ -7,7 +7,7 @@ from torch import nn
 
 from src.methods import register_method
 from src.methods.method import Method
-from src.methods.utils import bernoulli_entropy, multi_label_uncertainty, multi_class_uncertainty
+from src.methods.utils import bernoulli_entropy
 
 def build_transform(cfg):
     """Recursively build transforms (supports Compose, RandomChoice, etc.)."""

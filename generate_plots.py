@@ -65,15 +65,14 @@ def run(name, subdir, fn, *args, **kwargs):
 v.PLOTS_DIR = OUT_DIR
 
 # TEMPORARY: leave these methods out of every plot (clear the set to bring them back)
-EXCLUDE_METHODS = {}
+EXCLUDE_METHODS = {'het_xl'}
 for _u_type, _m_list in v.methods.items():
     v.methods[_u_type] = [m for m in _m_list if m not in EXCLUDE_METHODS]
 v.load_results(date_overrides=EXPERIMENTS, experiments=list(EXPERIMENTS))
 
 # 2_window: epistemic uncertainty of two experiments side by side
-run('plot_isic_alea', '2_window', v.plot_isic_epistemic, u_type='epistemic_uncertainty')
-run('plot_chexpert_alea', '2_window', v.plot_chexpert_epistemic, u_type='epistemic_uncertainty')
-run('plot_nih_alea', '2_window', v.plot_nih_alea, u_type='epistemic_uncertainty')
+for dataset in v.PAIRS:
+    run(f'plot_uncertainty_pair_{dataset}', '2_window', v.plot_uncertainty_pair, dataset, u_type='epistemic_uncertainty')
 
 # 1_window: aleatoric uncertainty of the aleatoric experiments (blur, resolution, amb); fracture is epistemic
 DATASET_TITLES = {'mnist': 'MNIST', 'isic': 'MILK', 'chexpert': 'CheXpert', 'nih': 'NIH', 'vin': 'VinDr'}
@@ -85,9 +84,14 @@ for exp in ['mnist_blur', 'isic_resolution'] + AMB_EXPERIMENTS:
 run('plot_uncertainty_single[mnist_fracture]', '1_window', v.plot_uncertainty_single, 'mnist_fracture',
     u_type='epistemic_uncertainty', title='MNIST')
 
-# performance: one window with the weighted prediction AUROC per level experiment
+# performance: one window with the  prediction AUROC per level experiment
+# (each experiment shows the methods listed in v.methods for its uncertainty type)
+ALEATORIC_LEVEL_EXPERIMENTS = ('blur', 'resolution')
 for exp in LEVEL_EXPERIMENTS:
-    run(f'plot_prediction_auroc[{exp}]', 'performance', v.plot_prediction_auroc, exp, average='weighted')
+    u_type = 'aleatoric_uncertainty' if exp.endswith(ALEATORIC_LEVEL_EXPERIMENTS) else 'epistemic_uncertainty'
+    excl = [m for m in v.ALL_METHODS if m not in v.methods[u_type]]
+    run(f'plot_prediction_auroc[{exp}]', 'performance', v.plot_prediction_auroc, exp, average='weighted',
+        exclude=excl)
 
 # performance of the ambiguity task: ambiguity-detection AUROC (aleatoric)
 for exp in AMB_EXPERIMENTS:
@@ -105,10 +109,12 @@ MISCLS_EXPERIMENTS = {
     'VinDr':    'vin_disease',
     'NIH':      'nih_disease',
 }
-for name, exp in MISCLS_EXPERIMENTS.items():
-    if exp in EXPERIMENTS:
-        run(f'plot_misclassification_auroc[{name}]', 'performance', v.plot_misclassification_auroc, exp,
-            header=name)
+MISCLS_AVAILABLE = {n: e for n, e in MISCLS_EXPERIMENTS.items() if e in EXPERIMENTS}
+# MNIST in its own table, all other datasets together
+run('miscls_auroc_table[MNIST]', 'performance', v.miscls_auroc_table,
+    {n: e for n, e in MISCLS_AVAILABLE.items() if n == 'MNIST'}, 'misclassification_auroc_table_mnist')
+run('miscls_auroc_table[other]', 'performance', v.miscls_auroc_table,
+    {n: e for n, e in MISCLS_AVAILABLE.items() if n != 'MNIST'}, 'misclassification_auroc_table_other')
 
 # dominant_rank: share of samples where aleatoric / epistemic dominates, per OOD level
 for exp in LEVEL_EXPERIMENTS:

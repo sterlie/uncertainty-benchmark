@@ -1,6 +1,7 @@
 .PHONY: run-experiment list-methods list-experiments \
         run-isic run-mnist \
-        run-chexpert run-nih run-vin
+        run-chexpert run-nih run-vin \
+        plots correlation-table
 
 # Defaults (override on CLI, e.g. make run-experiment DATASET=chexpert EXPERIMENT=chexpert_gender)
 PYTHON       ?= uq/bin/python
@@ -10,7 +11,7 @@ MODEL        ?= mlp
 TRAIN_SUBSET ?= null
 TEST_SUBSET  ?= null
 METHOD       ?= tta
-OPTIMIZER    ?= sgd_derma 
+OPTIMIZER    ?= sgd_derma
 NUM_RUNS     ?= 1
 
 # ── Utilities ─────────────────────────────────────────────────────────────
@@ -71,7 +72,7 @@ run-mnist:
 # Usage:
 #   make run-chexpert     EXPERIMENT=chexpert_gender MODEL=DenseNet METHOD=all_methods TRAIN_SUBSET=100 TEST_SUBSET=50
 #   make run-chexpert     EXPERIMENT=chexpert_age    MODEL=DenseNet METHOD=ddu         TRAIN_SUBSET=100 TEST_SUBSET=50
-#   make run-chexpert-amb                            MODEL=DenseNet METHOD=entropy     TRAIN_SUBSET=100 TEST_SUBSET=50
+#   make run-chexpert     EXPERIMENT=chexpert_amb    MODEL=DenseNet METHOD=entropy     TRAIN_SUBSET=100 TEST_SUBSET=50
 #   make run-nih          EXPERIMENT=nih_gender      MODEL=DenseNet METHOD=all_methods TRAIN_SUBSET=100 TEST_SUBSET=50
 #   make run-nih          EXPERIMENT=nih_age         MODEL=DenseNet METHOD=mc_dropout  TRAIN_SUBSET=100 TEST_SUBSET=50
 #   make run-vin          EXPERIMENT=vin_amb         MODEL=DenseNet METHOD=entropy     TRAIN_SUBSET=100 TEST_SUBSET=50
@@ -79,19 +80,6 @@ run-chexpert:
 	$(PYTHON) -m src.experiments.run_experiment \
 		dataset=chexpert \
 		experiment=$(EXPERIMENT) \
-		model=$(MODEL) \
-		method=$(METHOD) \
-		optimizer=$(OPTIMIZER) \
-		dataset.train_subset=$(TRAIN_SUBSET) \
-		dataset.test_subset=$(TEST_SUBSET) \
-		num_runs=$(NUM_RUNS) \
-		$(ARGS)
-
-# Uses chexpert_amb dataset config (train.csv) so -1 uncertain labels are present
-run-chexpert-amb:
-	$(PYTHON) -m src.experiments.run_experiment \
-		dataset=chexpert_amb \
-		experiment=chexpert_amb \
 		model=$(MODEL) \
 		method=$(METHOD) \
 		optimizer=$(OPTIMIZER) \
@@ -123,3 +111,11 @@ run-vin:
 		dataset.test_subset=$(TEST_SUBSET) \
 		num_runs=$(NUM_RUNS) \
 		$(ARGS)
+
+# ── Figures and tables from finished results ──────────────────────────────
+# Set the results date per experiment in EXPERIMENTS at the top of generate_plots.py first.
+plots:
+	$(PYTHON) generate_plots.py
+
+correlation-table:
+	$(PYTHON) generate_correlation_table.py

@@ -350,7 +350,6 @@ class Swag(Method):
         if self.is_multilabel:
             total_uncertainty, aleatoric_uncertainty, epistemic_uncertainty = multi_label_uncertainty(
                 predictions,
-                mean_prediction,
                 reduction=not self.uncertainty_per_class,
                 sigmoid=False,
                 eps=self.eps,

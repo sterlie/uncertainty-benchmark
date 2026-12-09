@@ -11,13 +11,11 @@ import pickle
 from pathlib import Path
 from typing import Dict, List
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader
 
-from src.utils.visualization import plot_uncertainty_line_plot, roc_simple
 from src.metrics import AUROC
 
 # ── Shared constants ──────────────────────────────────────────────────────
@@ -64,7 +62,7 @@ def _finite_binary_auroc(labels, scores) -> float:
     return float(roc_auc_score(labels, scores))
 
 
-# ── OOD subgroup task ─────────────────────────────────────────────────────
+# ── OOD subgroup task 
 
 def run_ood_subgroup_task(
     cfg,
@@ -72,7 +70,6 @@ def run_ood_subgroup_task(
     eval_loaders: Dict[str, DataLoader],
     level_names: List[str],
     result_dir: Path,
-    plot_dir: Path,
 ) -> Dict[str, object]:
     """OOD detection evaluation for subgroup-split experiments (by_age, by_disease_count).
 
@@ -148,27 +145,15 @@ def run_ood_subgroup_task(
         for n in ood_names
     ]
 
-    # ── 4. Uncertainty histograms ──────────────────────────────────────
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-    for idx, ut in enumerate(_OOD_UNCERTAINTY_KEYS):
-        id_scores = _finite_scores(id_arrays[ut])
-        axes[idx].hist(id_scores, label=f"ID ({id_name})", bins=50, alpha=0.5)
-        for i, oname in enumerate(ood_names):
-            ood_scores = _finite_scores(ood_arrays_list[i][ut])
-            axes[idx].hist(ood_scores, label=f"OOD {i+1} ({oname})", bins=50, alpha=0.5)
-        axes[idx].set_xlabel("Score")
-        axes[idx].set_ylabel("Count")
-        axes[idx].legend()
-        axes[idx].set_title(ut)
+    # ── 4. Uncertainty mean / std per group ────────────────────────────
+    for ut in _OOD_UNCERTAINTY_KEYS:
         m_id = _safe_mean(id_arrays[ut])
         m_oods = [_safe_mean(ood_arrays_list[i][ut]) for i in range(len(ood_names))]
         std_id = _safe_std(id_arrays[ut])
         std_oods = [_safe_std(ood_arrays_list[i][ut]) for i in range(len(ood_names))]
         performance[f"ood_dist_{ut}"] = [m_id] + m_oods
         performance[f"ood_dist_{ut}_std"] = [std_id] + std_oods
-    plt.tight_layout()
-    fig.savefig(plot_dir / "ood_uncertainty_distributions.png")
-    plt.close(fig)
+
 
     # ── 5. OOD detection AUROC ─────────────────────────────────────────
     # ID vs all OOD groups combined
@@ -186,30 +171,6 @@ def run_ood_subgroup_task(
         performance[f"ood_auroc_{ut}"] = auroc
         print(f"  OOD AUROC ({ut}): {auroc:.4f}")
 
-    # ── 6. ROC curve (epistemic, ID vs all OOD) ────────────────────────
-    roc_fig = roc_simple(
-        id_scores=id_arrays["epistemic_uncertainty"],
-        ood_scores=all_ood_arrays["epistemic_uncertainty"],
-        plot_title="ROC Curve for OOD Detection",
-    )
-    roc_fig.savefig(plot_dir / "ood_roc.png")
-    plt.close(roc_fig)
-
-    # ── 7. Line plot across all groups ────────────────────────────────
-    def _wrap(arrays_dict):
-        return [{k: torch.tensor(arrays_dict[k]) for k in _OOD_UNCERTAINTY_KEYS}]
-
-    groups = [(id_name, _wrap(id_arrays))]
-    for name, ood_arrays in zip(ood_names, ood_arrays_list):
-        groups.append((name, _wrap(ood_arrays)))
-
-    line_fig = plot_uncertainty_line_plot(
-        groups=groups,
-        plot_title="Uncertainty Across Subgroups",
-    )
-    line_fig.savefig(plot_dir / "ood_line_plot.png")
-    plt.close(line_fig)
-
     # ── 8. Misclassification detection (ID group only) ─────────────────
     uncertainty_id = group_uncertainties[id_name]
     predictions_id = uncertainty_id["predictions"]
@@ -225,13 +186,8 @@ def run_ood_subgroup_task(
         total_uncertainty = uncertainty_id["total_uncertainty"]
         if not isinstance(total_uncertainty, torch.Tensor):
             total_uncertainty = torch.as_tensor(total_uncertainty)
-        # miscls is built from numpy (CPU); keep scores on the same device for torchmetrics
         total_uncertainty = total_uncertainty.detach().cpu()
 
-        # Per-class uncertainty support is method-dependent (e.g. TTA always 
-        # collapses per-class scores to a scalar per sample, regardless of
-        # `cfg.dataset.uncertainty_per_class`), so whether `miscls` stays per-class
-        # or gets reduced follows `total_uncertainty`'s own shape.
         if predictions_id.ndim == 2 and gt_id.ndim == 2:
             # multilabel
             miscls = (predictions_id > 0.5) != gt_id.astype(bool)
@@ -255,185 +211,4 @@ def run_ood_subgroup_task(
     with open(result_dir / "ood_subgroup_performance.json", "w") as f:
         json.dump(performance, f, indent=4)
     print(f"  Saved OOD subgroup results → {result_dir / 'ood_subgroup_performance.json'}")
-    return performance
-
-
-_EPS = 1e-10
-_UQ_KEYS = ("total_uncertainty", "aleatoric_uncertainty", "epistemic_uncertainty")
-
-
-def _to_numpy(v) -> np.ndarray:
-    arr = v.detach().cpu().numpy() if isinstance(v, torch.Tensor) else np.asarray(v)
-    return arr.mean(axis=-1) if arr.ndim == 2 else arr
-
-
-def run_uncertainty_decomposition(
-    cfg,
-    method,
-    eval_loaders: Dict[str, DataLoader],
-    level_names: List[str],
-    expected_uq_type: str,
-    result_dir: Path,
-    plot_dir: Path,
-) -> Dict[str, object]:
-    """Compute sensitivity (TP / (TP + FN)) of uncertainty type attribution per severity level.
-
-    For each image, a correct attribution is:
-      - blur experiment     (expected_uq_key="aleatoric_uncertainty"):  aleatoric > epistemic
-      - fracture experiment (expected_uq_key="epistemic_uncertainty"):  epistemic > aleatoric
-
-    """
-    result_dir.mkdir(parents=True, exist_ok=True)
-    plot_dir.mkdir(parents=True, exist_ok=True)
-
-    other_uq_type = (
-        "epistemic_uncertainty"
-        if expected_uq_type == "aleatoric_uncertainty"
-        else "aleatoric_uncertainty"
-    )
-    
-    # inference
-    uncertainties: Dict[str, dict] = {}
-    for name in level_names:
-        cache = result_dir / f"uncertainty_decomp_{name}.pkl"
-        if cache.exists():
-            with open(cache, "rb") as f:
-                uncertainties[name] = pickle.load(f)
-            print(f"  Loaded cached uncertainty for '{name}'")
-        else:
-            uncertainties[name] = method.measure_uncertainty(eval_loaders[name])
-            with open(cache, "wb") as f:
-                pickle.dump(uncertainties[name], f)
-            print(f"  Computed uncertainty for '{name}'")
-
-    # normalize scores
-    # Min-max normalize aleatoric and epistemic globally across all levels
-    # so scale differences don't dominate the aleatoric > epistemic comparison
-    for uq_key in ("aleatoric_uncertainty", "epistemic_uncertainty"):
-        all_vals = np.concatenate([
-            _to_numpy(uncertainties[name][uq_key]) for name in level_names
-        ])
-
-        mean = np.nanmean(all_vals)
-        std = np.nanstd(all_vals)
-
-        for name in level_names:
-            arr = _to_numpy(uncertainties[name][uq_key])
-            arr = (arr - mean) / (std + 1e-10)
-            if uq_key == "aleatoric_uncertainty":
-                # NaN aleatoric = sample flagged OOD (DDU): epistemic dominates by definition
-                arr = np.where(np.isnan(arr), -np.inf, arr)
-            uncertainties[name][uq_key] = arr
-
-
-    # compute sensitivity on normalised uncertainty scores
-    performance: dict = {}
-    per_level_sensitivity: list = []
-    per_level_auroc: list = []
-
-    for name in level_names:
-        expected = _to_numpy(uncertainties[name][expected_uq_type])
-        other    = _to_numpy(uncertainties[name][other_uq_type])
-
-        tp = int(np.sum(expected > other))
-        fn = int(np.sum(expected <= other))
-
-        # log per-level sensitivity
-        sensitivity = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
-        print(f'level={name}, sensitivity={sensitivity}')
-        per_level_sensitivity.append(sensitivity)
-        performance[f"sensitivity_{name}"] = sensitivity
-
-        # per-level AUROC: score = expected, label = 1 if expected dominates
-        true_labels = (expected > other).astype(int)
-        n_pos, n_neg = int(true_labels.sum()), int((true_labels == 0).sum())
-        auroc = _finite_binary_auroc(true_labels, expected)
-        if np.isnan(auroc):
-            print(f"  [{name}] AUROC=nan  ({n_pos} pos, {n_neg} neg)")
-        else:
-            print(f"  [{name}] AUROC={auroc:.4f}  ({n_pos} pos / {n_neg} neg)")
-        per_level_auroc.append(auroc)
-        performance[f"auroc_{expected_uq_type}_{name}"] = auroc
-
-    # log over-all-levels sensitivity 
-    overall = float(np.nanmean(per_level_sensitivity))
-    performance["sensitivity_mean"] = overall
-    overall_auroc = float(np.nanmean(per_level_auroc))
-    performance["auroc_mean"] = overall_auroc
-
-    # PLot sensitivity bar chart 
-    fig, ax = plt.subplots(figsize=(8, 4))
-    x = np.arange(len(level_names))
-    color = "steelblue" if "aleatoric" in expected_uq_type else "tomato"
-    ax.bar(x, per_level_sensitivity, color=color)
-    ax.axhline(0.5, color="black", linestyle="--", linewidth=1, label="chance")
-    ax.set_xticks(x)
-    ax.set_xticklabels(level_names, rotation=30, ha="right")
-    ax.set_ylim(0, 1.05)
-    ax.set_ylabel("Sensitivity  [TP / (TP + FN)]")
-    ax.set_title(
-        f"Uncertainty attribution sensitivity\n"
-        f"expected: {expected_uq_type} > {other_uq_type}  |  mean = {overall:.3f}"
-    )
-    ax.legend()
-    plt.tight_layout()
-    fig.savefig(plot_dir / "sensitivity.png")
-    plt.close(fig)
-
-    # AUROC per-level line plot
-    gt_label = "aleatoric" if "aleatoric" in expected_uq_type else "epistemic"
-    fig, ax = plt.subplots(figsize=(9, 4))
-    ax.plot(x, per_level_auroc, marker="o", color=color)
-    ax.axhline(0.5, color="gray", linestyle="--", linewidth=1, label="random (0.5)")
-    ax.set_xticks(x)
-    ax.set_xticklabels(level_names, rotation=30, ha="right")
-    ax.set_ylabel(f"AUROC  ({gt_label} dominant vs not)")
-    ax.set_title(
-        f"Per-level AUROC — {gt_label} eval set\n"
-        f"score={expected_uq_type}, label=1 if dominant  |  mean = {overall_auroc:.3f}"
-    )
-    ax.set_ylim(0, 1.05)
-    ax.legend()
-    plt.tight_layout()
-    fig.savefig(plot_dir / "auroc_per_level.png", bbox_inches="tight")
-    plt.close(fig)
-
-    with open(result_dir / "sensitivity.json", "w") as f:
-        json.dump(performance, f, indent=4)
-    print(f"  Saved → {result_dir / 'sensitivity.json'}")
-
-
-    # Plot scatter: aleatoric vs epistemic per level
-    ncols = min(4, len(level_names))
-    nrows = int(np.ceil(len(level_names) / ncols))
-    fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 4 * nrows), squeeze=False)
-
-    for idx, name in enumerate(level_names):
-        ax = axes[idx // ncols][idx % ncols]
-        al = _to_numpy(uncertainties[name]["aleatoric_uncertainty"])
-        ep = _to_numpy(uncertainties[name]["epistemic_uncertainty"])
-        #correct = (al > ep) if expected_uq_type == "aleatoric_uncertainty" else (ep > al)
-        ax.scatter(al,  ep,  alpha=0.4, s=8, color="steelblue")
-        #  ax.scatter(al[~correct], ep, alpha=0.4, s=8, color="tomato",    label=f"incorrect ({(~correct).sum()})")
-        lim = max(al.max(), ep.max())
-        ax.plot([0, al.max()], [0, ep.max()], "k--", linewidth=0.8, alpha=0.5)
-        ax.set_xlim(0, al.max())
-        ax.set_ylim(0,  ep.max())
-        ax.set_xlabel("Aleatoric")
-        ax.set_ylabel("Epistemic")
-        ax.set_title(f"{name}  |  sens={per_level_sensitivity[idx]:.2f}")
-        ax.legend(fontsize=7, markerscale=2)
-
-    for idx in range(len(level_names), nrows * ncols):   # hide empty cells
-        axes[idx // ncols][idx % ncols].set_visible(False)
-
-    fig.suptitle(f"Aleatoric vs Epistemic per level", y=1.01)
-    plt.tight_layout()
-    fig.savefig(plot_dir / "sensitivity_scatter.png", bbox_inches="tight")
-    plt.close(fig)
-
-
-
-
-
     return performance

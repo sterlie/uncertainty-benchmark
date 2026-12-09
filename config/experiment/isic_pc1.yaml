@@ -4,3 +4,5 @@ lr: 0.001
 weight_decay: 0.0
 normalize: true
 distortion_pattern: pc1
+# Evaluate the saved ISIC models (models/isic/<method>/) on the standard split; never train
+load_pretrained_only: true

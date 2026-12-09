@@ -8,8 +8,6 @@ from src.models.model_factory import ModelFactory
 import numpy as np
 from torch.nn import functional as F
 
-from src.utils.metrics import get_acc_score, get_auc_score, get_NLL_score
-
 
 class Method(ABC):
     """Base method class for all uncertainty quantification methods."""
@@ -267,15 +265,3 @@ class Method(ABC):
             val_loader: Optional validation loader for methods that need to rebuild components
         """
         self.load_pretrained_model(path)
-
-
-    def evaluate_method(self, predictions, targets):
-        nll = get_NLL_score(predictions, targets)
-        accuracy = get_acc_score(predictions, targets)
-        auc = get_auc_score(predictions, targets)
-
-        return {
-            "nll": nll.detach().cpu().numpy(),
-            "accuracy": accuracy.detach().cpu().numpy(),
-            "auc": auc
-        }

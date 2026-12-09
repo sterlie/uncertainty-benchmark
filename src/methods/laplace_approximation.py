@@ -185,7 +185,6 @@ class LaplaceApproximation(Method):
             sigmoid = False
             total_uncertainty, aleatoric_uncertainty, epistemic_uncertainty = multi_label_uncertainty(
                 predictions,
-                mean_prediction,
                 reduction=not bool(self.config.dataset.get('uncertainty_per_class', False)),
                 sigmoid=sigmoid,
                 eps=self.eps,

@@ -1,9 +1,4 @@
 """Unified chest X-ray dataset module for CheXpert, NIH, and VinDr-CXR.
-
-All three datasets share the same multilabel disease classification structure
-with identical transform pipelines. Differences (column names, age grouping
-direction, disease labels, path resolution, metadata) are parameterised via 
-config and dataset-specific defaults in chest_adapter.py.
 """
 
 import os
