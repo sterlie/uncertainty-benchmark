@@ -111,11 +111,11 @@ legend_map = {
     'entropy':               'Entropy',
 }
 # Every method (used to find result dirs and for prediction-performance plots)
-ALL_METHODS = ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'entropy']
-# Methods shown per uncertainty type. HET-XL is excluded from all plots.
+ALL_METHODS = ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'het_xl', 'entropy']
+# Methods shown per uncertainty type.
 methods = {
     'epistemic_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu'],
-    'aleatoric_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA'],
+    'aleatoric_uncertainty': ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'het_xl'],
     'total_uncertainty':     ['mc_dropout', 'ensemble', 'swag', 'laplace_approximation', 'ddu', 'TTA', 'entropy'],
 }
 palette_dict = dict(zip(legend_map.values(), sns.color_palette('tab10', len(legend_map))))

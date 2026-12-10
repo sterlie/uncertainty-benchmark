@@ -65,7 +65,7 @@ def run(name, subdir, fn, *args, **kwargs):
 v.PLOTS_DIR = OUT_DIR
 
 # TEMPORARY: leave these methods out of every plot (clear the set to bring them back)
-EXCLUDE_METHODS = {'het_xl'}
+EXCLUDE_METHODS = {}
 for _u_type, _m_list in v.methods.items():
     v.methods[_u_type] = [m for m in _m_list if m not in EXCLUDE_METHODS]
 v.load_results(date_overrides=EXPERIMENTS, experiments=list(EXPERIMENTS))
