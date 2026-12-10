@@ -4,7 +4,7 @@ import os
 import pickle
 import random
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import hydra
 import matplotlib
@@ -18,6 +18,7 @@ from torch.utils.data import ConcatDataset, DataLoader, Subset
 
 from src.methods.method_factory import MethodFactory
 from src.experiments.datasets import get_dataset_adapter
+from src.experiments.datasets.base import cv_fold_indices, with_fold
 from src.experiments.tasks import run_ood_subgroup_task
 from src.metrics import AUROC
 
@@ -37,14 +38,6 @@ def _plot_amb_distributions(
     plot_dir: Path,
     prefix: str,
 ):
-    """Plots histograms of each uncertainty type, split by the binary target.
-
-    Per-class uncertainty support is method-dependent (e.g. TTA always collapses
-    per-class scores to a scalar per sample, regardless of
-    `cfg.dataset.uncertainty_per_class`), so for each uncertainty type the target
-    actually used (`targets_2d` vs `targets_1d`) follows that type's own score
-    shape rather than a single assumption for the whole task.
-    """
     fig, axes = plt.subplots(1, 3, figsize=(15, 5))
 
     for idx, ut in enumerate([
@@ -354,6 +347,200 @@ def _run_per_level_experiments(
     return comparison_summary
 
 
+
+_UNCERTAINTY_KEYS = ("total_uncertainty", "aleatoric_uncertainty", "epistemic_uncertainty")
+_SUBGROUP_PATTERNS = {"by_age", "by_disease_count", "by_gender",
+                      "age", "ink", "drop", "hair", "skin_tone",
+                      "resolution"}
+
+
+def _load_pkl(path: Path):
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+def _save_pkl(obj, path: Path) -> None:
+    with open(path, "wb") as f:
+        pickle.dump(obj, f)
+
+
+def _evaluate_method(
+    cfg: DictConfig,
+    method_name: str,
+    run_seed: int,
+    bundle,
+    model_dir: Path,
+    result_dir: Path,
+    plot_dir: Path,
+    distortion_pattern: str,
+) -> Optional[dict]:
+    """Train (or load) one method on one data split and measure its uncertainties on every level.
+    Returns the per-level summary (None for the ambiguity task). Does nothing but load the summary
+    when this split's results already exist."""
+    train_loader, val_loader, eval_loaders, level_names = bundle
+    is_amb = distortion_pattern == "amb"
+    dataset_name = str(cfg.dataset.name)
+    experiment_name = str(cfg.experiment.name)
+
+    marker = result_dir / ("amb_task_performance.json" if is_amb else "uncertainties_summary.json")
+    if marker.exists():
+        print({"method": method_name, "status": "skipped (results exist)", "path": str(result_dir)})
+        if is_amb:
+            return None
+        with open(marker) as f:
+            return json.load(f)
+
+    set_random_seed(run_seed)
+    method_cfg = MethodFactory.load_method_config(cfg, method_name)
+    method_cfg.seed = run_seed
+    method = MethodFactory.create(method_cfg)
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    result_dir.mkdir(parents=True, exist_ok=True)
+    plot_dir.mkdir(parents=True, exist_ok=True)
+
+    model_path = model_dir / f"base_model_{method_cfg.model.name}.pt"
+
+    if model_path.exists():
+        method.load_model(str(model_path), train_loader=train_loader, val_loader=val_loader)
+        print({"method": method_name, "model": "loaded", "path": str(model_path)})
+    elif bool(cfg.experiment.get("load_pretrained_only", False)):
+        raise FileNotFoundError(
+            f"{experiment_name} only evaluates saved models, but none was found at {model_path}. "
+            f"Train it first with another {dataset_name} experiment (same split and model)."
+        )
+    else:
+        method.train_model(
+            train_loader,
+            val_loader,
+            epochs=int(method_cfg.experiment.epochs),
+            lr=float(method_cfg.experiment.lr),
+        )
+        method.save_model(str(model_path))
+        print({"method": method_name, "model": "trained", "path": str(model_path)})
+
+    # Ambiguity task
+    if is_amb:
+        run_ambiguous_uncertainty_task(
+            cfg=cfg,
+            method=method,
+            val_loader=val_loader,
+            test_loader=list(eval_loaders.values())[0],
+            result_dir=result_dir,
+            plot_dir=plot_dir / "amb",
+            num_samples=int(cfg.get("num_samples", -1)),
+        )
+        return None
+
+    # Measure uncertainty on clean validation set (ID baseline)
+    valid_uncertainty_path = result_dir / "valid_uncertainties.pkl"
+    if valid_uncertainty_path.exists():
+        print({"method": method_name, "split": "val", "uncertainty": "loaded"})
+    else:
+        _save_pkl(method.measure_uncertainty(val_loader), valid_uncertainty_path)
+        print({"method": method_name, "split": "val", "uncertainty": "computed"})
+
+    # Measure uncertainty on each distortion level (OOD)
+    ood_uncertainties: Dict[str, dict] = {}
+    for level in level_names:
+        uncertainty_path = result_dir / f"ood_uncertainty_{level}.pkl"
+        if uncertainty_path.exists():
+            uncertainty = _load_pkl(uncertainty_path)
+            print({"method": method_name, "level": level, "uncertainty": "loaded"})
+        else:
+            uncertainty = method.measure_uncertainty(eval_loaders[level])
+            _save_pkl(uncertainty, uncertainty_path)
+            print({"method": method_name, "level": level, "uncertainty": "computed"})
+        ood_uncertainties[level] = uncertainty
+
+    method_summary = {
+        level: {k: _nanmean(ood_uncertainties[level][k]) for k in _UNCERTAINTY_KEYS}
+        for level in level_names
+    }
+
+    # OOD subgroup evaluation
+    if distortion_pattern in _SUBGROUP_PATTERNS:
+        run_ood_subgroup_task(
+            cfg=cfg,
+            method=method,
+            eval_loaders=eval_loaders,
+            level_names=level_names,
+            result_dir=result_dir / "ood_subgroup",
+        )
+
+    # Written last: its presence marks this split as finished
+    with open(marker, "w", encoding="utf-8") as f:
+        json.dump(method_summary, f, indent=2)
+    return method_summary
+
+
+def _pool_uncertainties(dicts: List[dict]) -> dict:
+    """Concatenate the uncertainty dicts of several folds along the sample axis (as the old
+    generic_kfold.py did). Values that are not per-sample arrays are kept as a list, one per fold."""
+    pooled = {}
+    for key in dicts[0]:
+        vals = [d[key] for d in dicts if key in d]
+        if all(isinstance(v, torch.Tensor) and v.ndim >= 1 for v in vals):
+            pooled[key] = torch.cat([v.detach().cpu() for v in vals], dim=0)
+        elif all(isinstance(v, np.ndarray) and v.ndim >= 1 for v in vals):
+            pooled[key] = np.concatenate(vals, axis=0)
+        else:
+            pooled[key] = vals
+    return pooled
+
+
+def _pool_folds(
+    cfg: DictConfig,
+    result_dir: Path,
+    folds: List[int],
+    level_names: List[str],
+    distortion_pattern: str,
+) -> dict:
+    """Pool the per-fold results in result_dir/fold_<k>/ into result_dir itself, in the same files a
+    single-split run writes, so the plots read a CV run like any other. Every image is in exactly one
+    held-out fold, so each pooled file holds every image once, scored by the model that did not see it."""
+    fold_dirs = [result_dir / f"fold_{k}" for k in folds]
+
+    def pool(name: str, out: Path) -> Optional[dict]:
+        parts = [_load_pkl(d / name) for d in fold_dirs if (d / name).exists()]
+        if not parts:
+            return None
+        pooled = _pool_uncertainties(parts)
+        out.mkdir(parents=True, exist_ok=True)
+        _save_pkl(pooled, out / Path(name).name)
+        return pooled
+
+    pool("valid_uncertainties.pkl", result_dir)
+
+    method_summary = {}
+    for level in level_names:
+        pooled = pool(f"ood_uncertainty_{level}.pkl", result_dir)
+        if pooled is not None:
+            method_summary[level] = {k: _nanmean(pooled[k]) for k in _UNCERTAINTY_KEYS}
+
+    if distortion_pattern in _SUBGROUP_PATTERNS:
+        subgroup_dir = result_dir / "ood_subgroup"
+        subgroup_names = [
+            level for level in level_names
+            if pool(f"ood_subgroup/ood_subgroup_{level}.pkl", subgroup_dir) is not None
+        ]
+        # Every subgroup pickle is now cached, so the task only recomputes the metrics on the pooled data
+        run_ood_subgroup_task(
+            cfg=cfg,
+            method=None,
+            eval_loaders={},
+            level_names=subgroup_names,
+            result_dir=subgroup_dir,
+        )
+
+    with open(result_dir / "folds.json", "w", encoding="utf-8") as f:
+        json.dump({"folds": list(folds)}, f)
+    with open(result_dir / "uncertainties_summary.json", "w", encoding="utf-8") as f:
+        json.dump(method_summary, f, indent=2)
+    print({"pooled_folds": list(folds), "path": str(result_dir)})
+    return method_summary
+
+
 @hydra.main(config_path="../../config", config_name="config", version_base=None)
 def main(cfg: DictConfig) -> None:
     print("Configuration loaded:")
@@ -371,23 +558,33 @@ def main(cfg: DictConfig) -> None:
     is_amb = (distortion_pattern == "amb")
 
     adapter = get_dataset_adapter(cfg)
-    base_train_loader, base_val_loader, eval_loaders, level_names = adapter.build_loaders(
-        cfg,
-        distortion_pattern=distortion_pattern if not is_amb else "plain",
+    loader_pattern = distortion_pattern if not is_amb else "plain"
+
+    # Cross-validation: one model per fold, results pooled over the folds (see _pool_folds).
+    # folds is None for datasets/configs without CV: one split, the old flat layout.
+    cv_enabled = bool(cfg.dataset.get("cv", {}).get("enabled", False))
+    folds: Optional[List[int]] = (
+        cv_fold_indices(cfg) if cv_enabled and adapter.supports_cross_validation() else None
     )
+    if folds is None:
+        fold_cfgs = {None: cfg}
+    else:
+        if is_amb:
+            raise NotImplementedError("The ambiguity task does not support cross-validation.")
+        fold_cfgs = {k: with_fold(cfg, k) for k in folds}
+        print({"cross_validation": {"folds": folds, "n_splits": int(cfg.dataset.cv.n_splits)}})
+    bundles = {k: adapter.build_loaders(fold_cfg, distortion_pattern=loader_pattern)
+               for k, fold_cfg in fold_cfgs.items()}
+    base_train_loader, base_val_loader, _, _ = next(iter(bundles.values()))
+    # Union over folds (a subgroup can be empty, and then missing, in one fold), first-seen order
+    level_names = list(dict.fromkeys(name for bundle in bundles.values() for name in bundle[3]))
 
     dataset_name = str(cfg.dataset.name)
     experiment_name = str(cfg.experiment.name)
-    run_id = str(cfg.output.get("run_id", "run"))
     project_root = Path(str(cfg.output.root))
     # Date comes from Hydra's output dir (results/YYYY-MM-DD/experiment_name)
     run_date = Path(HydraConfig.get().runtime.output_dir).parent.name
     results_root = project_root / "results"
-
-    def _find_existing_result(method_name: str, run_name: str, marker: str):
-        """Return existing result dir for this experiment/method/run on today's date, or None."""
-        candidate = results_root / run_date / experiment_name / method_name / run_name / marker
-        return candidate.parent if candidate.exists() else None
 
     # Repeat every method num_runs times with seeds seed, seed+1, ... (data splits stay fixed,
     # they are built above with cfg.seed). Results go to <method>/run_<i>/ when num_runs > 1.
@@ -397,7 +594,6 @@ def main(cfg: DictConfig) -> None:
 
     methods_to_run = _resolve_methods_to_run(cfg)
     comparison_summary: Dict[str, Dict[str, Dict[str, float]]] = {}
-    auroc_runs: Dict[str, List[Dict[str, float]]] = {}
 
     def _store_summary(method_name: str, run_name: str, summary) -> None:
         if run_name:
@@ -408,6 +604,8 @@ def main(cfg: DictConfig) -> None:
     if isinstance(base_train_loader, dict):
         # Adapter returned one train/val loader per severity level (e.g. MNIST blur) —
         # train a separate model per level instead of the single-model flow below.
+        if folds is not None:
+            raise NotImplementedError("Per-level training does not support cross-validation.")
         _run_per_level_experiments(
             cfg=cfg,
             dataset_name=dataset_name,
@@ -422,127 +620,46 @@ def main(cfg: DictConfig) -> None:
         )
         return
 
+    # Experiments that train on different data (e.g. isic_resolution) set model_subdir so they
+    # neither load nor overwrite the standard models of this dataset.
+    model_subdir = cfg.experiment.get("model_subdir", None)
+    model_root = project_root / "models" / dataset_name
+    if model_subdir:
+        model_root = model_root / str(model_subdir)
+
     for run_idx, method_name in itertools.product(range(num_runs), methods_to_run):
         run_name = _run_name(run_idx, num_runs)
         run_seed = int(cfg.seed) + run_idx
         print({"run": run_idx, "seed": run_seed, "method": method_name, "status": "start"})
-        set_random_seed(run_seed)
 
-        method_cfg = MethodFactory.load_method_config(cfg, method_name)
-        method_cfg.seed = run_seed  
-        method = MethodFactory.create(method_cfg)
-
-        # Experiments that train on different data (e.g. isic_resolution) set model_subdir so they
-        # neither load nor overwrite the standard models of this dataset.
-        model_subdir = cfg.experiment.get("model_subdir", None)
-        model_root = project_root / "models" / dataset_name
-        if model_subdir:
-            model_root = model_root / str(model_subdir)
         model_dir  = model_root / method_name / run_name
         result_dir = results_root / run_date / experiment_name / method_name / run_name
         plot_dir   = project_root / "plots"  / run_date / experiment_name / method_name / run_name
 
-        # Skip if results exist from today
-        _marker_name = "amb_task_performance.json" if is_amb else "uncertainties_summary.json"
-        _existing = _find_existing_result(method_name, run_name, _marker_name)
-        if _existing is not None:
-            print({"run": run_idx, "method": method_name, "status": "skipped (results exist)", "path": str(_existing)})
-            if not is_amb:
-                with open(_existing / _marker_name) as _f:
-                    _store_summary(method_name, run_name, json.load(_f))
-            continue
-        model_dir.mkdir(parents=True, exist_ok=True)
-        result_dir.mkdir(parents=True, exist_ok=True)
-        plot_dir.mkdir(parents=True, exist_ok=True)
-
-        model_path = model_dir / f"base_model_{method_cfg.model.name}.pt"
-
-        if model_path.exists():
-            method.load_model(str(model_path), train_loader=base_train_loader, val_loader=base_val_loader)
-            print({"method": method_name, "model": "loaded", "path": str(model_path)})
-        elif bool(cfg.experiment.get("load_pretrained_only", False)):
-            raise FileNotFoundError(
-                f"{experiment_name} only evaluates saved models, but none was found at {model_path}. "
-                f"Train it first with another {dataset_name} experiment (same split and model)."
+        if folds is None:
+            summary = _evaluate_method(
+                cfg, method_name, run_seed, bundles[None],
+                model_dir, result_dir, plot_dir, distortion_pattern,
             )
+        elif (result_dir / "uncertainties_summary.json").exists():
+            print({"run": run_idx, "method": method_name, "status": "skipped (pooled results exist)"})
+            with open(result_dir / "uncertainties_summary.json") as f:
+                summary = json.load(f)
         else:
-            method.train_model(
-                base_train_loader,
-                base_val_loader,
-                epochs=int(method_cfg.experiment.epochs),
-                lr=float(method_cfg.experiment.lr),
-            )
-            method.save_model(str(model_path))
-            print({"method": method_name, "model": "trained", "path": str(model_path)})
+            # One model per fold: models/<dataset>/<method>/[run_i/]fold_<k>/, results likewise
+            for k in folds:
+                fold_name = f"fold_{k}"
+                print({"run": run_idx, "method": method_name, "fold": k, "status": "start"})
+                _evaluate_method(
+                    fold_cfgs[k], method_name, run_seed, bundles[k],
+                    model_dir / fold_name, result_dir / fold_name, plot_dir / fold_name,
+                    distortion_pattern,
+                )
+            summary = _pool_folds(cfg, result_dir, folds, level_names, distortion_pattern)
 
-        # Ambiguity task 
-        if is_amb:
-            amb_plot_dir = plot_dir / "amb"
-            run_ambiguous_uncertainty_task(
-                cfg=cfg,
-                method=method,
-                val_loader=base_val_loader,
-                test_loader=list(eval_loaders.values())[0],
-                result_dir=result_dir,
-                plot_dir=amb_plot_dir,
-                num_samples=int(cfg.get("num_samples", -1)),
-            )
-            _store_summary(method_name, run_name, {})
-            continue
-
-        # Measure uncertainty on clean validation set (ID baseline)
-        valid_uncertainty_path = result_dir / "valid_uncertainties.pkl"
-        if valid_uncertainty_path.exists():
-            with open(valid_uncertainty_path, "rb") as f:
-                valid_uncertainties = pickle.load(f)
-            print({"method": method_name, "split": "val", "uncertainty": "loaded"})
-        else:
-            valid_uncertainties = method.measure_uncertainty(base_val_loader)
-            with open(valid_uncertainty_path, "wb") as f:
-                pickle.dump(valid_uncertainties, f)
-            print({"method": method_name, "split": "val", "uncertainty": "computed"})
-
-        # Measure uncertainty on each distortion level (OOD)
-        ood_uncertainties: Dict[str, dict] = {}
-        for level in level_names:
-            uncertainty_path = result_dir / f"ood_uncertainty_{level}.pkl"
-
-            if uncertainty_path.exists():
-                with open(uncertainty_path, "rb") as f:
-                    uncertainty = pickle.load(f)
-                print({"method": method_name, "level": level, "uncertainty": "loaded"})
-            else:
-                uncertainty = method.measure_uncertainty(eval_loaders[level])
-                with open(uncertainty_path, "wb") as f:
-                    pickle.dump(uncertainty, f)
-                print({"method": method_name, "level": level, "uncertainty": "computed"})
-
-            ood_uncertainties[level] = uncertainty
-
-        uncertainty_keys = ("total_uncertainty", "aleatoric_uncertainty", "epistemic_uncertainty")
-        method_summary = {
-            level: {k: _nanmean(ood_uncertainties[level][k]) for k in uncertainty_keys}
-            for level in level_names
-        }
-
-        with open(result_dir / "uncertainties_summary.json", "w", encoding="utf-8") as f:
-            json.dump(method_summary, f, indent=2)
-
-        # OOD subgroup evaluation 
-        _subgroup_patterns = {"by_age", "by_disease_count", "by_gender", 
-                              "age", "ink", "drop", "hair", "skin_tone",
-                              "resolution"}
-        if distortion_pattern in _subgroup_patterns:
-            run_ood_subgroup_task(
-                cfg=cfg,
-                method=method,
-                eval_loaders=eval_loaders,
-                level_names=level_names,
-                result_dir=result_dir / "ood_subgroup",
-            )             
-
-        _store_summary(method_name, run_name, method_summary)
+        _store_summary(method_name, run_name, summary if summary is not None else {})
         print({"run": run_idx, "method": method_name, "status": "done"})
+
 
     if len(methods_to_run) > 1 or num_runs > 1:
         comparison_path = results_root / run_date / experiment_name / "method_comparison_summary.json"

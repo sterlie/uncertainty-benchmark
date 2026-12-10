@@ -15,9 +15,8 @@ from sklearn.metrics import roc_auc_score
 from src.datasets.isic import build_isic_subgroup_slices
 from src.experiments.datasets.isic_adapter import (
     _read_merged_table,
-    _split_kfold,
-    _split_single,
     build_isic_pc1_frames,
+    iter_isic_splits,
 )
 
 
@@ -239,31 +238,41 @@ def _save(fig, name):
     print(f'Saved → {out}')
 
 
-def _isic_distribution_counts(experiment):
+def _isic_distribution_counts(experiment, rd=None):
     subgroup = experiment.removeprefix('isic_')
     dataset_cfg = OmegaConf.load(PROJECT_ROOT / 'config' / 'dataset' / 'isic.yaml')
+    seed = 11111
+    # Rebuild the split the run actually used (seed and CV folds from its saved config; older runs
+    # used fold 0 only), with the local data paths
+    run_cfg_path = rd / '.hydra' / 'config.yaml' if rd is not None else None
+    if run_cfg_path is not None and run_cfg_path.exists():
+        run_cfg = OmegaConf.load(run_cfg_path)
+        seed = int(run_cfg.get('seed', seed))
+        if 'cv' in run_cfg.get('dataset', {}):
+            dataset_cfg.cv = run_cfg.dataset.cv
     cfg = OmegaConf.create({
-        'seed': 11111,
+        'seed': seed,
         'data': {'root': str(PROJECT_ROOT / 'data')},
         'dataset': dataset_cfg,
     })
     OmegaConf.resolve(cfg)
     merged = _read_merged_table(cfg)
-    split = _split_kfold if cfg.dataset.get('cv', {}).get('enabled', False) else _split_single
-    if subgroup == 'resolution':
-        # Every level is the full test set at a different resolution
-        _, _, test_df = split(cfg, merged)
-        return [len(test_df)] * len(ORDERS[experiment])
-    if subgroup == 'pc1':
-        # Same split and binning as the experiment: PC1 fitted on train, val images binned along PC1
-        train_df, val_df, _ = split(cfg, merged)
-        test_frames = build_isic_pc1_frames(cfg, train_df, val_df)
-        return [len(test_frames.get(level, [])) for level in ORDERS[experiment]]
-
-    # Same as the experiment (isic_adapter.build_isic_loaders): the OOD levels are slices of the validation split
-    _, val_df, _ = split(cfg, merged)
-    subgroup_frames = build_isic_subgroup_slices(val_df, subgroup)
-    return [len(subgroup_frames.get(level, [])) for level in ORDERS[experiment]]
+    # Summed over every split the experiment ran: with CV over all folds that is every held-out
+    # fold, which is what the pooled result pickles hold
+    counts = np.zeros(len(ORDERS[experiment]), dtype=int)
+    for fold_cfg, train_df, val_df, test_df in iter_isic_splits(cfg, merged):
+        if subgroup == 'resolution':
+            # Every level is the full test set at a different resolution
+            counts += len(test_df)
+            continue
+        if subgroup == 'pc1':
+            # Same split and binning as the experiment: PC1 fitted on train, val images binned along PC1
+            frames = build_isic_pc1_frames(fold_cfg, train_df, val_df)
+        else:
+            # Same as the experiment (isic_adapter.build_isic_loaders): the OOD levels are slices of the validation split
+            frames = build_isic_subgroup_slices(val_df, subgroup)
+        counts += [len(frames.get(level, [])) for level in ORDERS[experiment]]
+    return counts.tolist()
 
 
 # ── Plot 1: Per-method OOD uncertainty grid (2 × 4) ──────────────────────────
@@ -334,7 +343,7 @@ def plot_distribution(experiment, save=True):
     ref       = _run_dirs(rd / available[0])[0] if available else None
 
     if experiment.startswith('isic_'):
-        counts = _isic_distribution_counts(experiment)
+        counts = _isic_distribution_counts(experiment, rd)
     else:
         counts = []
         for lv in order:
@@ -706,15 +715,23 @@ def plot_ambiguity_lines(experiment, save=True):
     plt.show()
 
 
-def _amb_majority_labels(run_dir, experiment, gt):
+def _amb_majority_labels(run_dir, experiment, gt, rd=None):
     """Majority-vote labels saved by the ambiguity task (amb_majority_labels.npy). Without that
     file only CheXpert can be rebuilt: its uncertain label (-1) -> 0, so majority == (gt == 1).
-    VinDr needs the radiologist fractions, which the saved results do not keep."""
+    VinDr needs the radiologist fractions, which the saved results do not keep, so it borrows the
+    file of another method in the same experiment dir (rd) when it fits gt: same shape and equal to
+    gt on every non-ambiguous label (the labels depend only on the data split, not the method)."""
     p = run_dir / 'amb_majority_labels.npy'
     if p.exists():
         return np.load(p)
     if experiment.startswith('chexpert'):
         return (gt == 1).astype(np.float32)
+    if rd is not None:
+        known = gt != -1
+        for q in sorted(rd.glob('*/amb_majority_labels.npy')) + sorted(rd.glob('*/run_*/amb_majority_labels.npy')):
+            maj = np.load(q)
+            if maj.shape == gt.shape and np.array_equal(maj[known], gt[known]):
+                return maj
     return None
 
 
@@ -738,7 +755,7 @@ def plot_ambiguity_prediction_auroc(experiment, average='weighted', header=None,
             res = load_pkl(p)
             probs = np.concatenate([_raw_np(r['predictions']) for r in res], axis=0)
             gt = np.concatenate([_raw_np(r['ground_truth']) for r in res], axis=0)
-            majority = _amb_majority_labels(run_dir, experiment, gt)
+            majority = _amb_majority_labels(run_dir, experiment, gt, rd)
             if majority is None or majority.shape != gt.shape:
                 missing.append(f'{method}/{run_dir.name}'); continue
             amb = (gt == -1).any(axis=-1)
@@ -763,7 +780,7 @@ def plot_ambiguity_prediction_auroc(experiment, average='weighted', header=None,
     ax.set_xticks(range(len(groups)))
     ax.set_xticklabels([f'{g}\n(n={int(n[g])})' for g in groups])
     ax.set_xlim(-0.3, 1.3)
-    ax.set_ylabel(f'Prediction {PRED_AUROC_LABELS.get(average, average)}')
+    ax.set_ylabel(f'Prediction AUC')
     ax.set_title(f'{header or experiment} - prediction performance by ambiguity (majority vote)')
     ax.legend(loc='center left', bbox_to_anchor=(1.01, 0.5), fontsize=7, frameon=False)
     plt.tight_layout()

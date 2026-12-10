@@ -22,16 +22,10 @@ val_ratio: 0.2
 test_ratio: 0.2
 
 
+# Stratified k-fold CV. fold_index: null trains and evaluates every fold (one model per fold) and
+# pools the held-out predictions of all folds; set it to 0..n_splits-1 to run that one fold only.
 cv:
   enabled: true
   n_splits: 5
-  fold_index: 0
+  fold_index: null
   seed: ${seed}
-
-# Used by the isic_pc1 experiment: PCA on the downscaled training images; the test images are
-# projected onto PC1 and split into n_bins bins.
-pc1:
-  n_bins: 4
-  bin_by: pc1              # pc1 (position along the PC1 line) or dist (Euclidean distance to the line)
-  binning: uniform         # uniform (equal-width bins) or quantile (equally populated bins)
-  pca_image_size: 64

@@ -21,7 +21,13 @@ from src.datasets.isic import (
     compute_isic_pc1,
     prepare_isic_table,
 )
-from src.experiments.datasets.base import DatasetExperimentAdapter, LoaderBundle, subset_df
+from src.experiments.datasets.base import (
+    DatasetExperimentAdapter,
+    LoaderBundle,
+    cv_fold_indices,
+    subset_df,
+    with_fold,
+)
 
 
 def _read_merged_table(cfg: DictConfig) -> pd.DataFrame:
@@ -116,7 +122,12 @@ def _split_single(cfg: DictConfig, df: pd.DataFrame):
 def _split_kfold(cfg: DictConfig, df: pd.DataFrame):
     cv_cfg = cfg.dataset.get("cv", {})
     n_splits = int(cv_cfg.get("n_splits", 5))
-    fold_index = int(cv_cfg.get("fold_index", 0))
+    if cv_cfg.get("fold_index", None) is None:
+        raise ValueError(
+            "dataset.cv.fold_index is null (run every fold): pick one fold with with_fold(cfg, k), "
+            "or use iter_isic_splits to get all of them."
+        )
+    fold_index = int(cv_cfg.fold_index)
     seed = int(cv_cfg.get("seed", cfg.seed))
 
     if fold_index < 0 or fold_index >= n_splits:
@@ -137,6 +148,17 @@ def _split_kfold(cfg: DictConfig, df: pd.DataFrame):
     val_df = subset_df(val_df.reset_index(drop=True), test_subset)
     test_df = subset_df(test_df.reset_index(drop=True), test_subset)
     return train_df, val_df, test_df
+
+
+def iter_isic_splits(cfg: DictConfig, df: pd.DataFrame):
+    """Yield (fold_cfg, train_df, val_df, test_df) for every split a run uses: one per CV fold
+    (all folds when dataset.cv.fold_index is null), or the single split when CV is off."""
+    if not bool(cfg.dataset.get("cv", {}).get("enabled", False)):
+        yield (cfg, *_split_single(cfg, df))
+        return
+    for fold in cv_fold_indices(cfg):
+        fold_cfg = with_fold(cfg, fold)
+        yield (fold_cfg, *_split_kfold(fold_cfg, df))
 
 
 def build_isic_pc1_frames(cfg: DictConfig, train_df: pd.DataFrame, test_df: pd.DataFrame) -> Dict[str, pd.DataFrame]:

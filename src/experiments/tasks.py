@@ -71,21 +71,9 @@ def run_ood_subgroup_task(
     level_names: List[str],
     result_dir: Path,
 ) -> Dict[str, object]:
-    """OOD detection evaluation for subgroup-split experiments (by_age, by_disease_count).
 
-    Runs inference on each subgroup loader, treats the first subgroup as ID and
-    all others as OOD, then computes:
-      - Per-subgroup classification metrics (AUROC per class for multilabel)
-      - OOD-detection AUROC for each uncertainty type (total / aleatoric / epistemic)
-      - Uncertainty histograms (ID vs each OOD group)
-      - ROC curves
-      - Mean ± variance line plot across groups (for exactly 3 groups)
-      - Misclassification detection AUROC
-    Results are saved to JSON; plots are saved under *plot_dir*.
-    """
     performance: dict = {}
     result_dir.mkdir(parents=True, exist_ok=True)
-    plot_dir.mkdir(parents=True, exist_ok=True)
 
     # inference per subgroup 
     group_uncertainties: Dict[str, dict] = {}
