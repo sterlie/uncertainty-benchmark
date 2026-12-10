@@ -1,0 +1,6 @@
+name: lesion_size
+epochs: 100
+lr: 0.001
+weight_decay: 0.0
+normalize: true
+distortion_pattern: lesion_size

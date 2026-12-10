@@ -1,0 +1,30 @@
+name: mcr
+batch_size: 16
+num_classes: 9
+channels: 3
+image_size: 224
+input_dim: 150528
+num_workers: 4
+pin_memory: true
+train_subset: null
+test_subset: null
+data_root: /work3/msafa/MCR-SL
+images_dir: ${dataset.data_root}/dermoscopic
+metadata_csv: ${dataset.data_root}/dermatology_diagnosis.csv
+groundtruth_csv: ${dataset.data_root}/lesion.csv
+subject_csv: ${dataset.data_root}/subject.csv
+image_csv: ${dataset.data_root}/image.csv
+image_id_col: image_id
+lesion_id_col: lesion_id
+subject_id_col: subject_id
+label_col: lesion_diagnosis
+group_col: subject_id
+val_ratio: 0.1
+test_ratio: 0.2
+
+
+cv:
+  enabled: true
+  n_splits: 5
+  fold_index: null
+  seed: ${seed}

@@ -1,0 +1,6 @@
+name: sunburn_response
+epochs: 100
+lr: 0.001
+weight_decay: 0.0
+normalize: true
+distortion_pattern: sunburn_response
