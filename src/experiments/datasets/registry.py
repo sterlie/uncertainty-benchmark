@@ -4,12 +4,14 @@ from omegaconf import DictConfig
 
 from src.experiments.datasets.base import DatasetExperimentAdapter
 from src.experiments.datasets.isic_adapter import ISICExperimentAdapter
+from src.experiments.datasets.mcr_adapter import MCRExperimentAdapter
 from src.experiments.datasets.mnist_adapter import MNISTExperimentAdapter
 from src.experiments.datasets.chest_adapter import ChestExperimentAdapter
 
 _ADAPTERS = {
     "mnist": MNISTExperimentAdapter,
     "isic": ISICExperimentAdapter,
+    "mcr": MCRExperimentAdapter,
     "chexpert": ChestExperimentAdapter,
     "nih": ChestExperimentAdapter,
     "vin": ChestExperimentAdapter,

@@ -1,0 +1,6 @@
+name: mcr_certainty_median
+epochs: 100
+lr: 0.001
+weight_decay: 0.0
+normalize: true
+distortion_pattern: certainty_median
