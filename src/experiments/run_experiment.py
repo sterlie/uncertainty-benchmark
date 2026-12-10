@@ -3,6 +3,7 @@ import json
 import os
 import pickle
 import random
+import warnings
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -474,70 +475,62 @@ def _evaluate_method(
     return method_summary
 
 
-def _pool_uncertainties(dicts: List[dict]) -> dict:
-    """Concatenate the uncertainty dicts of several folds along the sample axis (as the old
-    generic_kfold.py did). Values that are not per-sample arrays are kept as a list, one per fold."""
-    pooled = {}
-    for key in dicts[0]:
+def _mean_sd(values: list):
+    """Mean and sample sd over folds of numbers (or equal-length lists of numbers), NaNs ignored."""
+    arr = np.asarray(values, dtype=float)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        mean = np.nanmean(arr, axis=0)
+        sd = np.nanstd(arr, axis=0, ddof=1) if len(values) > 1 else np.zeros_like(mean)
+    return mean.tolist(), np.nan_to_num(sd).tolist()
+
+
+def _average_dicts(dicts: List[dict]) -> dict:
+    """Average JSON results of several folds key by key: every number (or list of numbers) becomes
+    the mean over the folds that have it, with the sd across folds under '<key>_fold_sd'.
+    Nested dicts are averaged recursively; anything else is taken from the first fold."""
+    out = {}
+    for key in dict.fromkeys(k for d in dicts for k in d):
         vals = [d[key] for d in dicts if key in d]
-        if all(isinstance(v, torch.Tensor) and v.ndim >= 1 for v in vals):
-            pooled[key] = torch.cat([v.detach().cpu() for v in vals], dim=0)
-        elif all(isinstance(v, np.ndarray) and v.ndim >= 1 for v in vals):
-            pooled[key] = np.concatenate(vals, axis=0)
+        if all(isinstance(v, dict) for v in vals):
+            out[key] = _average_dicts(vals)
+        elif all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals) or all(
+            isinstance(v, list) and v and all(isinstance(x, (int, float)) for x in v)
+            and len(v) == len(vals[0]) for v in vals
+        ):
+            out[key], out[f"{key}_fold_sd"] = _mean_sd(vals)
         else:
-            pooled[key] = vals
-    return pooled
+            out[key] = vals[0]
+    return out
 
 
-def _pool_folds(
-    cfg: DictConfig,
-    result_dir: Path,
-    folds: List[int],
-    level_names: List[str],
-    distortion_pattern: str,
-) -> dict:
-    """Pool the per-fold results in result_dir/fold_<k>/ into result_dir itself, in the same files a
-    single-split run writes, so the plots read a CV run like any other. Every image is in exactly one
-    held-out fold, so each pooled file holds every image once, scored by the model that did not see it."""
+def _average_folds(result_dir: Path, folds: List[int]) -> dict:
+    """Average the per-fold results in result_dir/fold_<k>/ (each fold's metrics computed on its own
+    held-out fold) into result_dir: uncertainties_summary.json and ood_subgroup/
+    ood_subgroup_performance.json hold the mean over folds and the sd across folds ('<key>_fold_sd').
+    The per-sample pickles stay in the fold dirs; the plots treat every fold as one run."""
     fold_dirs = [result_dir / f"fold_{k}" for k in folds]
 
-    def pool(name: str, out: Path) -> Optional[dict]:
-        parts = [_load_pkl(d / name) for d in fold_dirs if (d / name).exists()]
-        if not parts:
+    def load_json(path: Path) -> Optional[dict]:
+        if not path.exists():
             return None
-        pooled = _pool_uncertainties(parts)
-        out.mkdir(parents=True, exist_ok=True)
-        _save_pkl(pooled, out / Path(name).name)
-        return pooled
+        with open(path) as f:
+            return json.load(f)
 
-    pool("valid_uncertainties.pkl", result_dir)
+    subgroup = [r for r in (load_json(d / "ood_subgroup" / "ood_subgroup_performance.json") for d in fold_dirs) if r]
+    if subgroup:
+        (result_dir / "ood_subgroup").mkdir(parents=True, exist_ok=True)
+        with open(result_dir / "ood_subgroup" / "ood_subgroup_performance.json", "w", encoding="utf-8") as f:
+            json.dump(_average_dicts(subgroup), f, indent=4)
 
-    method_summary = {}
-    for level in level_names:
-        pooled = pool(f"ood_uncertainty_{level}.pkl", result_dir)
-        if pooled is not None:
-            method_summary[level] = {k: _nanmean(pooled[k]) for k in _UNCERTAINTY_KEYS}
-
-    if distortion_pattern in _SUBGROUP_PATTERNS:
-        subgroup_dir = result_dir / "ood_subgroup"
-        subgroup_names = [
-            level for level in level_names
-            if pool(f"ood_subgroup/ood_subgroup_{level}.pkl", subgroup_dir) is not None
-        ]
-        # Every subgroup pickle is now cached, so the task only recomputes the metrics on the pooled data
-        run_ood_subgroup_task(
-            cfg=cfg,
-            method=None,
-            eval_loaders={},
-            level_names=subgroup_names,
-            result_dir=subgroup_dir,
-        )
-
+    summaries = [r for r in (load_json(d / "uncertainties_summary.json") for d in fold_dirs) if r]
+    method_summary = _average_dicts(summaries)
     with open(result_dir / "folds.json", "w", encoding="utf-8") as f:
-        json.dump({"folds": list(folds)}, f)
+        json.dump({"folds": list(folds), "aggregation": "mean over folds"}, f)
+    # Written last: its presence marks the whole CV run as finished
     with open(result_dir / "uncertainties_summary.json", "w", encoding="utf-8") as f:
         json.dump(method_summary, f, indent=2)
-    print({"pooled_folds": list(folds), "path": str(result_dir)})
+    print({"averaged_folds": list(folds), "path": str(result_dir)})
     return method_summary
 
 
@@ -560,7 +553,7 @@ def main(cfg: DictConfig) -> None:
     adapter = get_dataset_adapter(cfg)
     loader_pattern = distortion_pattern if not is_amb else "plain"
 
-    # Cross-validation: one model per fold, results pooled over the folds (see _pool_folds).
+    # Cross-validation: one model per fold, results averaged over the folds (see _average_folds).
     # folds is None for datasets/configs without CV: one split, the old flat layout.
     cv_enabled = bool(cfg.dataset.get("cv", {}).get("enabled", False))
     folds: Optional[List[int]] = (
@@ -576,8 +569,6 @@ def main(cfg: DictConfig) -> None:
     bundles = {k: adapter.build_loaders(fold_cfg, distortion_pattern=loader_pattern)
                for k, fold_cfg in fold_cfgs.items()}
     base_train_loader, base_val_loader, _, _ = next(iter(bundles.values()))
-    # Union over folds (a subgroup can be empty, and then missing, in one fold), first-seen order
-    level_names = list(dict.fromkeys(name for bundle in bundles.values() for name in bundle[3]))
 
     dataset_name = str(cfg.dataset.name)
     experiment_name = str(cfg.experiment.name)
@@ -642,7 +633,7 @@ def main(cfg: DictConfig) -> None:
                 model_dir, result_dir, plot_dir, distortion_pattern,
             )
         elif (result_dir / "uncertainties_summary.json").exists():
-            print({"run": run_idx, "method": method_name, "status": "skipped (pooled results exist)"})
+            print({"run": run_idx, "method": method_name, "status": "skipped (fold-averaged results exist)"})
             with open(result_dir / "uncertainties_summary.json") as f:
                 summary = json.load(f)
         else:
@@ -655,7 +646,7 @@ def main(cfg: DictConfig) -> None:
                     model_dir / fold_name, result_dir / fold_name, plot_dir / fold_name,
                     distortion_pattern,
                 )
-            summary = _pool_folds(cfg, result_dir, folds, level_names, distortion_pattern)
+            summary = _average_folds(result_dir, folds)
 
         _store_summary(method_name, run_name, summary if summary is not None else {})
         print({"run": run_idx, "method": method_name, "status": "done"})

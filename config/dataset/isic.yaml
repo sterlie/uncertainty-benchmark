@@ -22,8 +22,9 @@ val_ratio: 0.2
 test_ratio: 0.2
 
 
-# Stratified k-fold CV. fold_index: null trains and evaluates every fold (one model per fold) and
-# pools the held-out predictions of all folds; set it to 0..n_splits-1 to run that one fold only.
+# Stratified k-fold CV. fold_index: null trains and evaluates every fold (one model per fold, each
+# evaluated on its own held-out fold) and reports the mean ± sd over folds; set it to 0..n_splits-1
+# to run that one fold only.
 cv:
   enabled: true
   n_splits: 5

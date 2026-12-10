@@ -159,11 +159,18 @@ def _is_per_level_layout(rd):
     return (rd / 'level_method_comparison_summary.json').exists()
 
 
+def _numbered_subdirs(d, prefix):
+    subs = [p for p in d.glob(f'{prefix}*') if p.is_dir() and p.name.removeprefix(prefix).isdigit()]
+    return sorted(subs, key=lambda p: int(p.name.removeprefix(prefix)))
+
+
 def _run_dirs(mdir):
-    """Per-seed result dirs of a method: <method>/run_<i>/ when the experiment was run with
-    num_runs > 1, otherwise just the method dir itself."""
-    runs = [p for p in mdir.glob('run_*') if p.is_dir() and p.name.removeprefix('run_').isdigit()]
-    return sorted(runs, key=lambda p: int(p.name.removeprefix('run_'))) or [mdir]
+    """Result dirs of a method, one per trained model: <method>/run_<i>/ when the experiment was run
+    with num_runs > 1, otherwise the method dir itself; with cross-validation every one of those is
+    split further into its fold_<k>/ dirs. Every plot computes its value per dir and shows the
+    mean ± sd over them, so a CV result is the average over folds (and seeds)."""
+    runs = _numbered_subdirs(mdir, 'run_') or [mdir]
+    return [f for r in runs for f in (_numbered_subdirs(r, 'fold_') or [r])]
 
 
 def _mean_sd(values, axis=0):
@@ -257,8 +264,8 @@ def _isic_distribution_counts(experiment, rd=None):
     })
     OmegaConf.resolve(cfg)
     merged = _read_merged_table(cfg)
-    # Summed over every split the experiment ran: with CV over all folds that is every held-out
-    # fold, which is what the pooled result pickles hold
+    # Summed over every split the experiment ran: with CV over all folds, the held-out folds together
+    # (the number of images evaluated; each fold's plotted values come from its own share)
     counts = np.zeros(len(ORDERS[experiment]), dtype=int)
     for fold_cfg, train_df, val_df, test_df in iter_isic_splits(cfg, merged):
         if subgroup == 'resolution':
